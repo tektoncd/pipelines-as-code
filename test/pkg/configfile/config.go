@@ -76,6 +76,7 @@ type BitbucketCloudConfig struct {
 	User          string `env:"TEST_BITBUCKET_CLOUD_USER"           json:"user"           yaml:"user"`
 	Token         string `env:"TEST_BITBUCKET_CLOUD_TOKEN"          json:"token"          yaml:"token"`
 	WebhookSecret string `env:"TEST_BITBUCKET_CLOUD_WEBHOOK_SECRET" json:"webhook_secret" yaml:"webhook_secret"`
+	Secret        string `env:"TEST_BITBUCKET_CLOUD_SECRET"         json:"secret"         yaml:"secret"`
 	E2ERepository string `env:"TEST_BITBUCKET_CLOUD_E2E_REPOSITORY" json:"e2e_repository" yaml:"e2e_repository"`
 }
 
