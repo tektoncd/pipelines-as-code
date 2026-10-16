@@ -3,6 +3,7 @@ package bitbucketcloud
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -69,24 +70,50 @@ const taskStatusTemplate = `{{range $taskrun := .TaskRunList }} | **{{ formatCon
 {{ end }}`
 
 func (v *Provider) Validate(_ context.Context, _ *params.Run, event *info.Event) error {
+	if event.Provider == nil {
+		return fmt.Errorf("event.Provider is nil")
+	}
+
+	// This is enforced independently of source-IP checking.
+	if event.Provider.WebhookSecret != "" {
+		v.Logger.Info("Validating HMAC signature for webhook")
+
+		if event.Request == nil {
+			return fmt.Errorf("http request not found")
+		}
+
+		signature := event.Request.Header.Get(github.SHA256SignatureHeader)
+		if signature == "" {
+			signature = event.Request.Header.Get(github.SHA1SignatureHeader)
+		}
+
+		// Check for missing signature header
+		if signature == "" {
+			return fmt.Errorf("webhook secret is configured but no signature header present (X-Hub-Signature or X-Hub-Signature-256). Hint: did you configure the webhook secret in your Bitbucket repository settings?")
+		}
+
+		// Check for empty signature value
+		if signature == "sha256=" || signature == "sha1=" {
+			return fmt.Errorf("webhook secret is configured but signature header is empty (header present but no hash value)")
+		}
+
+		if err := github.ValidateSignature(signature, event.Request.Payload, []byte(event.Provider.WebhookSecret)); err != nil {
+			return fmt.Errorf("HMAC signature validation failed: %w", err)
+		}
+
+		v.Logger.Info("HMAC signature validated successfully")
+	}
+
 	if v.pacInfo.BitbucketCloudCheckSourceIP {
-		v.Logger.Info("Skipping signature validation because source IP check is enabled")
-		return nil
+		v.Logger.Info("Source IP validation is enabled.")
 	}
 
-	v.Logger.Info("Validating signature for the event as bitbucket-cloud-check-source-ip is disabled in PaC configmap")
+	// Require at least one authentication mechanism to be active
+	if event.Provider.WebhookSecret == "" && !v.pacInfo.BitbucketCloudCheckSourceIP {
+		return fmt.Errorf("no authentication mechanism enabled: please configure a webhook secret or enable bitbucket-cloud-check-source-ip in the PaC ConfigMap")
+	}
 
-	signature := event.Request.Header.Get(github.SHA256SignatureHeader)
-	if signature == "" {
-		signature = event.Request.Header.Get(github.SHA1SignatureHeader)
-	}
-	if signature == "" || signature == "sha256=" {
-		return fmt.Errorf("no signature has been detected, for security reason we are not allowing webhooks that has no secret (hint: did you forget to set webhook secret in your repository settings?)")
-	}
-	if event.Provider.WebhookSecret == "" {
-		return fmt.Errorf("no webhook secret has been set, in repository CR or secret")
-	}
-	return github.ValidateSignature(signature, event.Request.Payload, []byte(event.Provider.WebhookSecret))
+	return nil
 }
 
 func (v *Provider) SetLogger(logger *zap.SugaredLogger) {
@@ -99,6 +126,87 @@ func (v *Provider) GetConfig() *info.ProviderConfig {
 		APIURL:         bitbucket.DEFAULT_BITBUCKET_API_BASE_URL,
 		Name:           "bitbucket-cloud",
 	}
+}
+
+const expectedURLFormat = "https://bitbucket.org/workspace/repo"
+
+// decodePathComponent decodes percent-encoding in a URL path component with error handling.
+func decodePathComponent(component, componentName string) (string, error) {
+	decoded, err := url.PathUnescape(component)
+	if err != nil {
+		return "", fmt.Errorf("invalid percent-encoding in %s: %w", componentName, err)
+	}
+	return decoded, nil
+}
+
+// parseBitbucketCloudURL extracts workspace and repository from Bitbucket Cloud URL.
+// Expected format: https://bitbucket.org/{workspace}/{repository}
+func parseBitbucketCloudURL(repoURL string) (workspace, repo string, err error) {
+	repoURL = strings.TrimSpace(repoURL)
+	repoURL = strings.TrimSuffix(strings.TrimSuffix(repoURL, "/"), ".git")
+
+	parsedURL, err := url.Parse(repoURL)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid URL: %w", err)
+	}
+
+	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+		return "", "", fmt.Errorf("repository URL must be an HTTP(S) URL: %s", repoURL)
+	}
+
+	if parsedURL.Hostname() == "" {
+		return "", "", fmt.Errorf("invalid Bitbucket URL: missing hostname: %s", repoURL)
+	}
+
+	pathParts := strings.Split(strings.Trim(parsedURL.Path, "/"), "/")
+	if len(pathParts) < 2 {
+		return "", "", fmt.Errorf("invalid Bitbucket URL format (expected: %s): %s", expectedURLFormat, repoURL)
+	}
+
+	workspace = pathParts[0]
+	repo = pathParts[1]
+
+	if workspace == "" || repo == "" {
+		return "", "", fmt.Errorf("invalid Bitbucket URL: workspace and repository must be non-empty: %s", repoURL)
+	}
+
+	// Decode percent-encoding to normalize URLs for comparison
+	workspace, err = decodePathComponent(workspace, "workspace")
+	if err != nil {
+		return "", "", err
+	}
+	repo, err = decodePathComponent(repo, "repository")
+	if err != nil {
+		return "", "", err
+	}
+
+	return workspace, repo, nil
+}
+
+// validateRepositoryIdentity ensures the payload's workspace and repository
+// match the Repository CR URL.
+func validateRepositoryIdentity(repo *v1alpha1.Repository, event *info.Event) error {
+	// Extract workspace/repo from the Repository CR URL (percent-decoded).
+	wantWorkspace, wantRepo, err := parseBitbucketCloudURL(repo.Spec.URL)
+	if err != nil {
+		return fmt.Errorf("failed to parse Repository CR URL: %w", err)
+	}
+
+	// Bitbucket normalizes workspace/repo to lowercase, but a Repository CR
+	// URL may use different casing, so a case-only difference still refers
+	// to the same repository.
+	if !strings.EqualFold(wantWorkspace, event.Organization) {
+		return fmt.Errorf("workspace mismatch: Repository CR URL indicates %q, payload specifies %q",
+			wantWorkspace, event.Organization)
+	}
+
+	// Validate repository matches (case-insensitive comparison)
+	if !strings.EqualFold(wantRepo, event.Repository) {
+		return fmt.Errorf("repository mismatch: Repository CR URL indicates %q, payload specifies %q",
+			wantRepo, event.Repository)
+	}
+
+	return nil
 }
 
 func (v *Provider) CreateStatus(_ context.Context, event *info.Event, statusopts status.StatusOpts) error {
@@ -226,12 +334,27 @@ func (v *Provider) GetFileInsideRepo(_ context.Context, event *info.Event, path,
 }
 
 func (v *Provider) SetClient(_ context.Context, run *params.Run, event *info.Event, repo *v1alpha1.Repository, eventEmitter *events.EventEmitter) error {
+	// Validate event.Provider is not nil before accessing its fields
+	if event.Provider == nil {
+		return fmt.Errorf("event.Provider is nil")
+	}
+
 	if event.Provider.Token == "" {
 		return fmt.Errorf("no git_provider.secret has been set in the repo crd")
 	}
 	if event.Provider.User == "" {
 		return fmt.Errorf("no git_provider.user has been in repo crd")
 	}
+
+	// Validate repository identity when repo is provided
+	// In production webhook flow, repo is always provided (from reconciler after matching Repository CR)
+	// Only allow nil repo for API-only operations (e.g., e2e test setup for creating branches/PRs)
+	if repo != nil {
+		if err := validateRepositoryIdentity(repo, event); err != nil {
+			return fmt.Errorf("repository identity validation failed: %w", err)
+		}
+	}
+
 	bbClient, err := bitbucket.NewBasicAuth(event.Provider.User, event.Provider.Token)
 	if err != nil {
 		return fmt.Errorf("failed to create bitbucket client: %w", err)
@@ -247,6 +370,7 @@ func (v *Provider) SetClient(_ context.Context, run *params.Run, event *info.Eve
 	v.eventEmitter = eventEmitter
 	v.repo = repo
 	v.triggerEvent = event.EventType
+
 	return nil
 }
 

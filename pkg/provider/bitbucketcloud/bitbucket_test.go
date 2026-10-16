@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/ktrysmt/go-bitbucket"
+	"github.com/openshift-pipelines/pipelines-as-code/pkg/apis/pipelinesascode/v1alpha1"
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/params"
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/params/clients"
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/params/info"
@@ -118,14 +119,22 @@ func TestSetClient(t *testing.T) {
 		name          string
 		wantErrSubstr string
 		event         *info.Event
+		repo          *v1alpha1.Repository
 		token         string
 	}{
 		{
 			name: "set token",
 			event: &info.Event{
+				Organization: "workspace",
+				Repository:   "repo",
 				Provider: &info.Provider{
 					Token: "token",
 					User:  "user",
+				},
+			},
+			repo: &v1alpha1.Repository{
+				Spec: v1alpha1.RepositorySpec{
+					URL: "https://bitbucket.org/workspace/repo",
 				},
 			},
 		},
@@ -149,6 +158,31 @@ func TestSetClient(t *testing.T) {
 			},
 			wantErrSubstr: "no git_provider.secret",
 		},
+		{
+			name: "nil repo parameter allowed for API operations",
+			event: &info.Event{
+				Organization: "workspace",
+				Repository:   "repo",
+				Provider: &info.Provider{
+					Token: "token",
+					User:  "user",
+				},
+			},
+			repo:          nil,
+			wantErrSubstr: "",
+		},
+		{
+			name: "nil event.Provider",
+			event: &info.Event{
+				Provider: nil,
+			},
+			repo: &v1alpha1.Repository{
+				Spec: v1alpha1.RepositorySpec{
+					URL: "https://bitbucket.org/workspace/repo",
+				},
+			},
+			wantErrSubstr: "event.Provider is nil",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -164,7 +198,7 @@ func TestSetClient(t *testing.T) {
 
 			v := Provider{}
 			v.SetLogger(testLog)
-			err := v.SetClient(ctx, fakeRun, tt.event, nil, nil)
+			err := v.SetClient(ctx, fakeRun, tt.event, tt.repo, nil)
 
 			if tt.wantErrSubstr != "" {
 				assert.ErrorContains(t, err, tt.wantErrSubstr)
@@ -471,15 +505,26 @@ func TestValidate(t *testing.T) {
 			wantErr:       true,
 		},
 		{
-			name:          "source IP check enabled",
+			name:          "source IP check enabled with valid HMAC",
 			secret:        "mysecret",
-			webhookSecret: "wrongsecret",
+			webhookSecret: "mysecret",
 			payload:       `{"hola": "mundo"}`,
 			hashFunc:      sha256.New,
 			prefixheader:  "sha256",
 			header:        "X-Hub-Signature-256",
 			sourceIPCheck: true,
-			wantLog:       "Skipping signature validation because source IP check is enabled",
+			wantLog:       "HMAC signature validated successfully",
+		},
+		{
+			name:          "source IP check enabled with invalid HMAC",
+			secret:        "wrongsecret",
+			webhookSecret: "mysecret",
+			payload:       `{"hola": "mundo"}`,
+			hashFunc:      sha256.New,
+			prefixheader:  "sha256",
+			header:        "X-Hub-Signature-256",
+			sourceIPCheck: true,
+			wantErr:       true,
 		},
 	}
 	for _, tt := range tests {

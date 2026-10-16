@@ -18,11 +18,18 @@ import (
 
 const bitbucketCloudIPrangesList = "https://ip-ranges.atlassian.com/"
 
-// lastForwarderForIP get last ip from the X-Forwarded-For chain
+// lastForwarderForIP returns the last hop of the X-Forwarded-For chain, reading
+// across all header lines. http.Header.Values returns every X-Forwarded-For line
+// separately (http.Header.Get returns only the first), which matters when a proxy
+// such as the OpenShift router appends its hop as an additional line rather than
+// extending the first. The relevant hop is the last element of the last line.
 // https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Forwarded-For
-func lastForwarderForIP(xff string) string {
-	split := strings.Split(xff, ",")
-	return split[len(split)-1]
+func lastForwarderForIP(xff []string) string {
+	if len(xff) == 0 {
+		return ""
+	}
+	split := strings.Split(xff[len(xff)-1], ",")
+	return strings.TrimSpace(split[len(split)-1])
 }
 
 // checkFromPublicCloudIPS Grab public IP from public cloud and make sure we match it.
@@ -34,7 +41,6 @@ func (v *Provider) checkFromPublicCloudIPS(ctx context.Context, run *params.Run,
 	if sourceIP == "" {
 		return false, fmt.Errorf("we need to check the source_ip but no source_ip has been passed")
 	}
-	sourceIP = lastForwarderForIP(sourceIP)
 
 	netsourceIP := net.ParseIP(sourceIP)
 	data, err := run.Clients.GetURL(ctx, bitbucketCloudIPrangesList)
@@ -100,8 +106,18 @@ func parsePayloadType(event, rawPayload string) (any, error) {
 
 func (v *Provider) ParsePayload(ctx context.Context, run *params.Run, request *http.Request, payload string) (*info.Event, error) {
 	processedEvent := info.NewEvent()
-
 	event := request.Header.Get("X-Event-Key")
+	sourceIP := lastForwarderForIP(request.Header.Values("X-Forwarded-For"))
+
+	allowed, err := v.checkFromPublicCloudIPS(ctx, run, sourceIP)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, fmt.Errorf("payload is not coming from the public bitbucket cloud ips as defined here: %s",
+			bitbucketCloudIPrangesList)
+	}
+
 	eventInt, err := parsePayloadType(event, payload)
 	if err != nil || eventInt == nil {
 		return info.NewEvent(), err
@@ -110,16 +126,6 @@ func (v *Provider) ParsePayload(ctx context.Context, run *params.Run, request *h
 	err = json.Unmarshal([]byte(payload), &eventInt)
 	if err != nil {
 		return info.NewEvent(), err
-	}
-
-	sourceIP := request.Header.Get("X-Forwarded-For")
-	allowed, err := v.checkFromPublicCloudIPS(ctx, run, sourceIP)
-	if err != nil {
-		return nil, err
-	}
-	if !allowed {
-		return nil, fmt.Errorf("payload is not coming from the public bitbucket cloud ips as defined here: %s",
-			bitbucketCloudIPrangesList)
 	}
 
 	processedEvent.Event = eventInt
