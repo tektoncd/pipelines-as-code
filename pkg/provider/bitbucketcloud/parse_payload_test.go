@@ -28,6 +28,7 @@ func TestParsePayload(t *testing.T) {
 		expectedRef               string
 		eventType                 string
 		sourceIP                  string
+		extraForwardedFor         []string
 		allowedConfig             map[string]map[string]string
 		additionalAllowedsourceIP string
 		targetPipelinerun         string
@@ -173,6 +174,42 @@ func TestParsePayload(t *testing.T) {
 			},
 		},
 		{
+			// When the first X-Forwarded-For line holds an allowed IP but the
+			// proxy appends the actual source IP as a later line, the last hop
+			// across all lines is what counts, not the first line's value.
+			name:              "source ip check reads last hop across multiple header lines",
+			wantErr:           true,
+			payloadEvent:      bbcloudtest.MakePREvent("account", "sender", "sha", ""),
+			eventType:         "pullrequest:created",
+			sourceIP:          "1.2.3.1",
+			extraForwardedFor: []string{"9.9.9.9"},
+			allowedConfig: map[string]map[string]string{
+				bitbucketCloudIPrangesList: {
+					"body": `{"items": [{"cidr": "1.2.3.10/16"}]}`,
+					"code": "200",
+				},
+			},
+		},
+		{
+			// The hop appended by the proxy as the last header line is an allowed
+			// Atlassian IP, so the request is accepted.
+			name:              "check source ip allowed on last of multiple header lines",
+			expectedEventType: triggertype.PullRequest.String(),
+			payloadEvent:      bbcloudtest.MakePREvent("account", "sender", "sha", ""),
+			expectedAccountID: "account",
+			expectedSender:    "sender",
+			expectedSHA:       "sha",
+			eventType:         "pullrequest:created",
+			sourceIP:          "9.9.9.9",
+			extraForwardedFor: []string{"1.2.3.1"},
+			allowedConfig: map[string]map[string]string{
+				bitbucketCloudIPrangesList: {
+					"body": `{"items": [{"cidr": "1.2.3.10/16"}]}`,
+					"code": "200",
+				},
+			},
+		},
+		{
 			name:              "retest comment with a pipelinerun",
 			expectedEventType: opscomments.RetestSingleCommentEventType.String(),
 			payloadEvent:      bbcloudtest.MakePREvent("account", "sender", "sha", "/retest dummy"),
@@ -235,6 +272,12 @@ func TestParsePayload(t *testing.T) {
 			req := &http.Request{Header: map[string][]string{}}
 			req.Header.Set("X-Event-Key", tt.eventType)
 			req.Header.Set("X-Forwarded-For", tt.sourceIP)
+			// Additional X-Forwarded-For header lines, as appended by a proxy
+			// such as the OpenShift router (its default append policy adds a new
+			// line rather than extending the first).
+			for _, xff := range tt.extraForwardedFor {
+				req.Header.Add("X-Forwarded-For", xff)
+			}
 
 			run := &params.Run{}
 

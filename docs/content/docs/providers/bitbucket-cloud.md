@@ -175,7 +175,7 @@ Create a [`Repository` CR]({{< relref "/docs/guides/repository-crd" >}}) with th
     name: my-repo
     namespace: target-namespace
   spec:
-    url: "https://bitbucket.com/workspace/repo"
+    url: "https://bitbucket.org/workspace/repo"
     git_provider:
       user: "your_atlassian_account_email"
       secret:
@@ -183,7 +183,7 @@ Create a [`Repository` CR]({{< relref "/docs/guides/repository-crd" >}}) with th
         # Set this if you have a different key in your secret
         # key: "provider.token"
       webhook_secret:
-        # required when IP-Based validation is disabled in pipelines-as-code configmap.
+        # Strongly recommended for production deployments to ensure webhook authenticity
         name: "bitbucket-cloud-token"
         # Set this if you have a different key in your secret
         # key: "webhook.secret"
@@ -213,12 +213,49 @@ You can only reference a user by the `ACCOUNT_ID` in a owner file. For reason se
 <https://developer.atlassian.com/cloud/bitbucket/bitbucket-api-changes-gdpr/#introducing-atlassian-account-id-and-nicknames>
 {{< /callout >}}
 
+## Webhook Authentication
+
+Pipelines-as-Code provides two independent authentication mechanisms for
+webhooks from Bitbucket Cloud. For production deployments, **webhook secrets
+are strongly recommended** as the primary authentication control.
+
+### Webhook Secret Validation (Recommended)
+
 {{< callout type="info" >}}
+**Best Practice**: Always configure webhook secrets for production repositories.
+{{< /callout >}}
 
-### IP-based validation (defense-in-depth)
+Bitbucket Cloud supports HMAC webhook secrets to cryptographically verify that
+webhook payloads are authentic. When you configure a webhook secret on the
+Repository CR, Pipelines-as-Code validates the signature header on every
+webhook event.
 
-Pipelines-as-Code verifies that webhooks originate from Bitbucket Cloud IP addresses by fetching the
-IP list from <https://ip-ranges.atlassian.com/>.
+Pipelines-as-Code checks the `X-Hub-Signature-256` header (HMAC-SHA256)
+first and falls back to `X-Hub-Signature` (HMAC-SHA1) if the SHA256 header
+is not present.
+
+To configure webhook secrets:
+
+1. Generate a strong random secret (e.g., using `openssl rand -base64 32`)
+2. Add the secret to your Bitbucket Cloud webhook settings:
+   - Go to **Repository settings → Workflows → Webhooks → Edit → Secret**
+   - Enter the same secret value
+3. Configure the secret in your Repository CR (automatically done by `tkn pac create repo`)
+
+**Note**: When a webhook secret is configured, HMAC validation is
+**always enforced**, regardless of other authentication settings. Invalid or missing
+signatures will be rejected.
+
+### IP-based Validation (Defense-in-Depth)
+
+{{< callout type="info" >}}
+IP-based validation provides an **additional layer of protection** but should not
+be relied upon as the sole authentication mechanism. Use webhook secrets as your
+primary protection.
+{{< /callout >}}
+
+Pipelines-as-Code can verify that webhooks originate from Bitbucket Cloud IP
+addresses by fetching the IP list from <https://ip-ranges.atlassian.com/>.
 
 - To add extra IP addresses or networks, set the
   `bitbucket-cloud-additional-source-ip` key in the `pipelines-as-code`
@@ -226,25 +263,19 @@ IP list from <https://ip-ranges.atlassian.com/>.
 
 - To disable IP checking, set `bitbucket-cloud-check-source-ip` to `false`
   in the `pipelines-as-code` ConfigMap.
-{{< /callout >}}
 
-### Webhook Secret Validation
+**Limitations of IP-based validation**:
 
-In addition to IP-based validation, Pipelines-as-Code can also verify
-Bitbucket Cloud supports HMAC webhook secrets. When you configure a
-webhook secret on the Repository CR, Pipelines-as-Code validates the
-signature header on every incoming webhook to verify the payload was
-sent by Bitbucket Cloud and has not been tampered with.
+- May not be effective in complex proxy configurations
+- Depends on correct forwarded-header handling
+- Atlassian IP ranges may change without notice
 
-Note: If IP-Based validation is disabled, Pipelines-as-Code falls back to
-webhook secret validation to protect PipelineRuns being triggered from unverified source.
+**Best Practice**: Enable **both** webhook secrets and IP-based validation for
+defense-in-depth. Both checks are independent and cumulative:
 
-Pipelines-as-Code checks the `X-Hub-Signature-256` header (HMAC-SHA256)
-first and falls back to `X-Hub-Signature` (HMAC-SHA1) if the SHA256 header
-is not present.
-
-Make sure the same secret value is configured in your Bitbucket Cloud webhook
-settings under **Repository settings → Workflow → Webhooks → Edit → Secret**.
+- If webhook secret is configured → HMAC signature is **always** validated
+- If IP checking is enabled → source IP is **always** validated
+- At least one authentication mechanism must be active
 
 ## Add Webhook Secret
 
