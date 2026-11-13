@@ -34,12 +34,14 @@ func TestReconcilerAdmit(t *testing.T) {
 		Status: authorizationv1.SubjectAccessReviewStatus{Allowed: true},
 	}
 	tests := []struct {
-		name    string
-		repo    *v1alpha1.Repository
-		allowed bool
-		result  string
-		sars    []*authorizationv1.SubjectAccessReview
-		op      v1.Operation
+		name          string
+		repo          *v1alpha1.Repository
+		allowed       bool
+		result        string
+		sars          []*authorizationv1.SubjectAccessReview
+		op            v1.Operation
+		repoNewURL    string
+		repoNewStatus *v1alpha1.RepositoryRunStatus
 	}{
 		{
 			name: "allow",
@@ -269,7 +271,36 @@ func TestReconcilerAdmit(t *testing.T) {
 				},
 			},
 			op:      v1.Update,
+			repoNewStatus: &v1alpha1.RepositoryRunStatus{
+				PipelineRunName: "test-run",
+			},
 			allowed: true,
+		},
+		{
+			name: "deny repository spec update by user without PipelineRun create permission",
+			repo: testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+				Name:             "test-run",
+				InstallNamespace: "ns",
+				URL:              "https://github.com/owner/new-repo",
+			}),
+			sars: []*authorizationv1.SubjectAccessReview{
+				{
+					Spec: authorizationv1.SubjectAccessReviewSpec{
+						User: "pac-watcher",
+						ResourceAttributes: &authorizationv1.ResourceAttributes{
+							Namespace: "ns",
+							Verb:      "create",
+							Group:     pipeline.PipelineRunResource.Group,
+							Resource:  pipeline.PipelineRunResource.Resource,
+						},
+					},
+					Status: authorizationv1.SubjectAccessReviewStatus{Allowed: false},
+				},
+			},
+			op:      v1.Update,
+			repoNewURL: "https://github.com/owner/new-url",
+			allowed: false,
+			result: "user pac-watcher does not have permission to create PipelineRuns in namespace ns",
 		},
 		{
 			name: "allow user with PipelineRun create permission",
@@ -333,6 +364,21 @@ func TestReconcilerAdmit(t *testing.T) {
 				Operation: tt.op,
 				UserInfo:  authenticationv1.UserInfo{Username: username},
 				Object:    runtime.RawExtension{Raw: userRepo},
+			}
+			// On UPDATE the API server always sends the previous object. These
+			// cases model status-only updates (the spec is unchanged), so set
+			// OldObject to the same object. if there is new URL or new status,
+			// set it to the tt.repo and marhsal it to JSON again.
+			if tt.op == v1.Update {
+				if tt.repoNewURL != "" {
+					tt.repo.Spec.URL = tt.repoNewURL
+				}
+				if tt.repoNewStatus != nil {
+					tt.repo.Status = []v1alpha1.RepositoryRunStatus{*tt.repoNewStatus}
+				}
+				userRepo, err = json.Marshal(tt.repo)
+				assert.NilError(t, err)
+				req.OldObject = runtime.RawExtension{Raw: userRepo}
 			}
 			res := r.Admit(ctx, req)
 
