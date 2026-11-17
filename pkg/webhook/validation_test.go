@@ -2,6 +2,9 @@ package webhook
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/apis/pipelinesascode/v1alpha1"
@@ -14,6 +17,8 @@ import (
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	rtesting "knative.dev/pkg/reconciler/testing"
 )
 
@@ -270,7 +275,7 @@ func TestReconcilerAdmit(t *testing.T) {
 					Status: authorizationv1.SubjectAccessReviewStatus{Allowed: false},
 				},
 			},
-			op:      v1.Update,
+			op: v1.Update,
 			repoNewStatus: &v1alpha1.RepositoryRunStatus{
 				PipelineRunName: "test-run",
 			},
@@ -297,10 +302,10 @@ func TestReconcilerAdmit(t *testing.T) {
 					Status: authorizationv1.SubjectAccessReviewStatus{Allowed: false},
 				},
 			},
-			op:      v1.Update,
+			op:         v1.Update,
 			repoNewURL: "https://github.com/owner/new-url",
-			allowed: false,
-			result: "user pac-watcher does not have permission to create PipelineRuns in namespace ns",
+			allowed:    false,
+			result:     "user pac-watcher does not have permission to create PipelineRuns in namespace ns",
 		},
 		{
 			name: "allow user with PipelineRun create permission",
@@ -386,6 +391,99 @@ func TestReconcilerAdmit(t *testing.T) {
 			if !res.Allowed {
 				assert.Equal(t, res.Result.Message, tt.result)
 			}
+		})
+	}
+}
+
+func TestValidateRepositoryURLGitHubEnterpriseDetection(t *testing.T) {
+	tests := []struct {
+		name           string
+		path           string
+		serverHeader   string
+		wantErrContain string
+	}{
+		{
+			name:           "github enterprise header rejects subgroup",
+			path:           "/owner/repo/subgroup",
+			serverHeader:   "GitHub.com",
+			wantErrContain: "found 3 path segments",
+		},
+		{
+			name:         "non github enterprise header allows subgroup",
+			path:         "/owner/repo/subgroup",
+			serverHeader: "nginx",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Server", tt.serverHeader)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			err := validateRepositoryURL(fmt.Sprintf("%s%s", server.URL, tt.path), "")
+			if tt.wantErrContain != "" {
+				assert.ErrorContains(t, err, tt.wantErrContain)
+				return
+			}
+			assert.NilError(t, err)
+		})
+	}
+}
+
+func TestCanCreatePipelineRunsPassesUserInfo(t *testing.T) {
+	tests := []struct {
+		name     string
+		userInfo authenticationv1.UserInfo
+	}{
+		{
+			name: "uid and extra are forwarded",
+			userInfo: authenticationv1.UserInfo{
+				Username: "arn:aws:sts::123456789012:assumed-role/role/session",
+				UID:      "aws-iam-authenticator:123:AROAEXAMPLE",
+				Groups:   []string{"system:authenticated"},
+				Extra: map[string]authenticationv1.ExtraValue{
+					"accessKeyId": {"AKIAEXAMPLE"},
+					"sessionName": {"session"},
+				},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _ := rtesting.SetupFakeContext(t)
+			kubeClient := fake.NewSimpleClientset()
+			var captured *authorizationv1.SubjectAccessReview
+			kubeClient.PrependReactor("create", "subjectaccessreviews", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				create, ok := action.(k8stesting.CreateAction)
+				if !ok {
+					return true, nil, fmt.Errorf("unexpected action type %T", action)
+				}
+				sar, ok := create.GetObject().(*authorizationv1.SubjectAccessReview)
+				if !ok {
+					return true, nil, fmt.Errorf("unexpected object type %T", create.GetObject())
+				}
+				captured = sar.DeepCopy()
+				sar.Status.Allowed = true
+				return true, sar, nil
+			})
+			r := reconciler{client: kubeClient}
+			req := &v1.AdmissionRequest{Namespace: "namespace", UserInfo: tt.userInfo}
+
+			allowed, err := r.canCreatePipelineRuns(ctx, req)
+			assert.NilError(t, err)
+			assert.Assert(t, allowed, "expected the SubjectAccessReview to be allowed")
+			assert.Assert(t, captured != nil, "no SubjectAccessReview was created")
+			assert.Equal(t, tt.userInfo.Username, captured.Spec.User)
+			assert.Equal(t, tt.userInfo.UID, captured.Spec.UID, "UID not forwarded to SubjectAccessReview")
+			assert.DeepEqual(t, tt.userInfo.Groups, captured.Spec.Groups)
+			expectedExtra := map[string]authorizationv1.ExtraValue{}
+			for k, v := range tt.userInfo.Extra {
+				expectedExtra[k] = authorizationv1.ExtraValue(v)
+			}
+			assert.DeepEqual(t, expectedExtra, captured.Spec.Extra)
 		})
 	}
 }
