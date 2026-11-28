@@ -23,7 +23,7 @@ func MakePR(t *testing.T, bprovider bitbucketcloud.Provider, runcnx *params.Run,
 	intf, err := bprovider.Client().Repositories.PullRequests.Create(&bitbucket.PullRequestsOptions{
 		Owner:        opts.Organization,
 		RepoSlug:     opts.Repo,
-		Title:        title,
+		Title:        new(title),
 		Message:      "A new PR for testing",
 		SourceBranch: targetRefName,
 	})
