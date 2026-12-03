@@ -1,1 +1,1 @@
-nightly
+nightly-66590907b-20261203
