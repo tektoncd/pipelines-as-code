@@ -93,13 +93,17 @@ type Overlap struct {
 // invisible to it. Working from the recorded intervals cannot miss a window.
 //
 // PipelineRuns that never started are ignored. One still running when the
-// snapshot was taken is treated as running until the latest end seen, which is
-// the least favourable reading and so cannot hide an overshoot. Kubernetes
-// timestamps have second granularity, so an interval that ends in the same
-// second it started is treated as a point and cannot overlap anything.
+// snapshot was taken is treated as running until just after the latest
+// timestamp seen, so it overlaps every run still going at that moment,
+// including one that started last. That is the least favourable reading and so
+// cannot hide an overshoot.
+//
+// Kubernetes timestamps have second granularity, so a finished run that ends in
+// the same second it started is treated as a point and cannot overlap anything:
+// counting it would turn a missed detection into a false alarm.
 func MaxConcurrency(prs []v1.PipelineRun) Overlap {
 	intervals := make([]Interval, 0, len(prs))
-	var latestEnd time.Time
+	var latest time.Time
 	for i := range prs {
 		pr := &prs[i]
 		if pr.Status.StartTime == nil || pr.Status.StartTime.IsZero() {
@@ -109,13 +113,24 @@ func MaxConcurrency(prs []v1.PipelineRun) Overlap {
 		if pr.Status.CompletionTime != nil && !pr.Status.CompletionTime.IsZero() {
 			iv.End = pr.Status.CompletionTime.Time
 		}
-		if iv.End.After(latestEnd) {
-			latestEnd = iv.End
+		if iv.End.After(latest) {
+			latest = iv.End
 		}
-		if iv.Start.After(latestEnd) {
-			latestEnd = iv.Start
+		if iv.Start.After(latest) {
+			latest = iv.Start
 		}
 		intervals = append(intervals, iv)
+	}
+
+	// still running when we looked: assume it ran past every timestamp recorded.
+	// Ending it exactly at the latest one would give the run that started last a
+	// zero-length interval, and it would be dropped below as if it had finished
+	// within a second, even though that is the run an overshoot would admit.
+	stillRunningEnd := latest.Add(time.Nanosecond)
+	for i := range intervals {
+		if intervals[i].End.IsZero() {
+			intervals[i].End = stillRunningEnd
+		}
 	}
 
 	type edge struct {
@@ -124,17 +139,12 @@ func MaxConcurrency(prs []v1.PipelineRun) Overlap {
 	}
 	edges := make([]edge, 0, len(intervals)*2)
 	for _, iv := range intervals {
-		end := iv.End
-		if end.IsZero() {
-			// still running when we looked: assume it ran to the very end
-			end = latestEnd
-		}
-		if !end.After(iv.Start) {
+		if !iv.End.After(iv.Start) {
 			// finished within the same second it started, so it never overlapped
 			// anything we can prove
 			continue
 		}
-		edges = append(edges, edge{at: iv.Start, delta: 1}, edge{at: end, delta: -1})
+		edges = append(edges, edge{at: iv.Start, delta: 1}, edge{at: iv.End, delta: -1})
 	}
 
 	// ends before starts at the same instant, so a run that finishes exactly as
@@ -157,11 +167,7 @@ func MaxConcurrency(prs []v1.PipelineRun) Overlap {
 	}
 
 	for _, iv := range intervals {
-		end := iv.End
-		if end.IsZero() {
-			end = latestEnd
-		}
-		if !iv.Start.After(result.At) && end.After(result.At) {
+		if !iv.Start.After(result.At) && iv.End.After(result.At) {
 			result.Names = append(result.Names, iv.Name)
 		}
 	}
