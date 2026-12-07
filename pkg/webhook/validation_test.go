@@ -24,10 +24,11 @@ import (
 
 func TestReconcilerAdmitMetadataOnlyUpdate(t *testing.T) {
 	tests := []struct {
-		name     string
-		username string
-		allowed  bool
-		result   string
+		name       string
+		username   string
+		changeSpec bool
+		allowed    bool
+		result     string
 	}{
 		{
 			name:     "allow garbage collector metadata-only update without PipelineRun permission",
@@ -39,6 +40,13 @@ func TestReconcilerAdmitMetadataOnlyUpdate(t *testing.T) {
 			username: "unauthorized-user",
 			allowed:  false,
 			result:   "user unauthorized-user does not have permission to create PipelineRuns in namespace gc-test",
+		},
+		{
+			name:       "deny garbage collector update that changes the spec without PipelineRun permission",
+			username:   "system:serviceaccount:kube-system:generic-garbage-collector",
+			changeSpec: true,
+			allowed:    false,
+			result:     "user system:serviceaccount:kube-system:generic-garbage-collector does not have permission to create PipelineRuns in namespace gc-test",
 		},
 	}
 	for _, tt := range tests {
@@ -58,6 +66,9 @@ func TestReconcilerAdmitMetadataOnlyUpdate(t *testing.T) {
 			})
 			newRepo := oldRepo.DeepCopy()
 			newRepo.Finalizers = []string{"foregroundDeletion"}
+			if tt.changeSpec {
+				newRepo.Spec.URL = "https://github.com/owner/other"
+			}
 
 			oldRaw, err := json.Marshal(oldRepo)
 			assert.NilError(t, err)
