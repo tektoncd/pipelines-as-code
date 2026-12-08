@@ -274,6 +274,10 @@ func isOtherGitProviderURL(rawURL string) bool {
 		return false
 	}
 	host := parsedURL.Hostname()
+	// Bitbucket Cloud repositories are served from bitbucket.org, which does not contain "bitbucket-cloud".
+	if host == "bitbucket.org" || strings.HasSuffix(host, ".bitbucket.org") {
+		return true
+	}
 	for _, provider := range []string{"gitlab", "bitbucket-cloud", "gitea", "forgejo"} {
 		if strings.Contains(host, provider) {
 			return true

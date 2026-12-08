@@ -470,3 +470,26 @@ func TestRepositoryCreateSkipsWebhookWhenGitHubAppInstalled(t *testing.T) {
 		})
 	}
 }
+
+func TestIsOtherGitProviderURL(t *testing.T) {
+	tests := []struct {
+		name string
+		url  string
+		want bool
+	}{
+		{name: "Bitbucket Cloud host", url: "https://bitbucket.org/workspace/repo", want: true},
+		{name: "Bitbucket Cloud host with www", url: "https://www.bitbucket.org/workspace/repo", want: true},
+		{name: "GitLab host", url: "https://gitlab.com/group/repo", want: true},
+		{name: "Gitea host", url: "https://gitea.example.com/org/repo", want: true},
+		{name: "Forgejo host", url: "https://forgejo.example.com/pac/demo", want: true},
+		{name: "GitHub Enterprise host without github", url: "https://ghe.example.com/pac/test-repo", want: false},
+		{name: "github.com repository with provider name in path", url: "https://github.com/org/gitlab-tools", want: false},
+		{name: "github.com repository", url: "https://github.com/org/repo", want: false},
+		{name: "unparseable URL", url: "://bad", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isOtherGitProviderURL(tt.url))
+		})
+	}
+}
