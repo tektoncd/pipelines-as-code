@@ -12,7 +12,6 @@ import (
 
 	"cel.dev/cel-go/cel"
 	celast "cel.dev/cel-go/common/ast"
-	"github.com/openshift-pipelines/pipelines-as-code/pkg/action"
 	apincoming "github.com/openshift-pipelines/pipelines-as-code/pkg/apis/incoming"
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/apis/pipelinesascode/keys"
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/apis/pipelinesascode/v1alpha1"
@@ -709,7 +708,7 @@ func (p *PacRun) cancelFollowUpRun(ctx context.Context, repo *v1alpha1.Repositor
 		return
 	}
 	p.logger.Infof("cancel-in-progress: cancelling follow-up pipelinerun %v/%v: %s", namespace, name, reason)
-	if _, err := action.PatchPipelineRun(ctx, p.logger, "cancel patch", p.run.Clients.Tekton, run, cancelMergePatch); err != nil {
+	if err := p.cancelRun(ctx, run); err != nil {
 		p.eventEmitter.EmitMessage(repo, zap.ErrorLevel, "CancelInProgress",
 			fmt.Sprintf("failed to cancel pipelineRun %s/%s: %s", namespace, name, err.Error()))
 	}

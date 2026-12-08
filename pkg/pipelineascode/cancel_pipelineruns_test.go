@@ -24,8 +24,10 @@ import (
 	zapobserver "go.uber.org/zap/zaptest/observer"
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/selection"
 	k8stesting "k8s.io/client-go/testing"
 	"knative.dev/pkg/apis"
@@ -562,16 +564,18 @@ func TestCancelInProgressMatchingPipelineRun(t *testing.T) {
 	observer, catcher := zapobserver.New(zap.InfoLevel)
 	logger := zap.New(observer).Sugar()
 	tests := []struct {
-		name                   string
-		nocancelcheck          bool
-		event                  *info.Event
-		repo                   *v1alpha1.Repository
-		pipelineRuns           []*pipelinev1.PipelineRun
-		cancelInProgressOnPR   bool
-		cancelInProgressOnPush bool
-		cancelledPipelineRuns  map[string]bool
-		wantErrString          string
-		wantLog                string
+		name                      string
+		nocancelcheck             bool
+		event                     *info.Event
+		repo                      *v1alpha1.Repository
+		pipelineRuns              []*pipelinev1.PipelineRun
+		cancelInProgressOnPR      bool
+		cancelInProgressOnPush    bool
+		cancelledPipelineRuns     map[string]bool
+		hardCancelledPipelineRuns map[string]bool
+		prepare                   func(t *testing.T, stdata testclient.Clients)
+		wantErrString             string
+		wantLog                   string
 	}{
 		{
 			name:         "skipped/no pr",
@@ -1557,6 +1561,146 @@ func TestCancelInProgressMatchingPipelineRun(t *testing.T) {
 					ConcurrencyLimit: new(1),
 				},
 			},
+			hardCancelledPipelineRuns: map[string]bool{
+				"pr-foo-2": true,
+			},
+			wantLog: "cancel-in-progress: cancelling pipelinerun foo/",
+		},
+		{
+			name: "cancel/queued pull request with finally tasks is hard cancelled",
+			event: &info.Event{
+				Repository:        "foo",
+				SHA:               "foosha",
+				HeadBranch:        "head",
+				EventType:         string(triggertype.PullRequest),
+				TriggerTarget:     triggertype.PullRequest,
+				PullRequestNumber: pullReqNumber,
+			},
+			pipelineRuns: []*pipelinev1.PipelineRun{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "pr-foo",
+						Namespace: "foo",
+						Labels:    fooRepoLabels,
+						Annotations: map[string]string{
+							keys.CancelInProgress: "true",
+							keys.OriginalPRName:   "pr-foo",
+							keys.Repository:       "foo",
+							keys.SourceBranch:     "head",
+						},
+					},
+				},
+				{
+					// queued behind the concurrency limit, never started: a
+					// graceful cancel would run its finally task outside the limit
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "pr-foo-2",
+						Namespace: "foo",
+						Labels:    fooRepoLabels,
+						Annotations: map[string]string{
+							keys.CancelInProgress: "true",
+							keys.OriginalPRName:   "pr-foo",
+							keys.Repository:       "foo",
+							keys.SourceBranch:     "head",
+						},
+					},
+					Spec: pipelinev1.PipelineRunSpec{
+						Status: pipelinev1.PipelineRunSpecStatusPending,
+						PipelineSpec: &pipelinev1.PipelineSpec{
+							Tasks: []pipelinev1.PipelineTask{
+								{Name: "build", TaskRef: &pipelinev1.TaskRef{Name: "build"}},
+							},
+							Finally: []pipelinev1.PipelineTask{
+								{Name: "notify", TaskRef: &pipelinev1.TaskRef{Name: "notify"}},
+							},
+						},
+					},
+				},
+			},
+			repo: &v1alpha1.Repository{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "foo",
+					Name:      "foo",
+				},
+				Spec: v1alpha1.RepositorySpec{
+					URL:              "https://github.com/fooorg/foo",
+					ConcurrencyLimit: new(1),
+				},
+			},
+			hardCancelledPipelineRuns: map[string]bool{
+				"pr-foo-2": true,
+			},
+			wantLog: "cancel-in-progress: cancelling pipelinerun foo/",
+		},
+		{
+			name: "cancel/queued pull request admitted while cancelling is gracefully cancelled",
+			event: &info.Event{
+				Repository:        "foo",
+				SHA:               "foosha",
+				HeadBranch:        "head",
+				EventType:         string(triggertype.PullRequest),
+				TriggerTarget:     triggertype.PullRequest,
+				PullRequestNumber: pullReqNumber,
+			},
+			pipelineRuns: []*pipelinev1.PipelineRun{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "pr-foo",
+						Namespace: "foo",
+						Labels:    fooRepoLabels,
+						Annotations: map[string]string{
+							keys.CancelInProgress: "true",
+							keys.OriginalPRName:   "pr-foo",
+							keys.Repository:       "foo",
+							keys.SourceBranch:     "head",
+						},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "pr-foo-2",
+						Namespace: "foo",
+						Labels:    fooRepoLabels,
+						Annotations: map[string]string{
+							keys.CancelInProgress: "true",
+							keys.OriginalPRName:   "pr-foo",
+							keys.Repository:       "foo",
+							keys.SourceBranch:     "head",
+						},
+					},
+					Spec: pipelinev1.PipelineRunSpec{
+						Status: pipelinev1.PipelineRunSpecStatusPending,
+					},
+				},
+			},
+			repo: &v1alpha1.Repository{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "foo",
+					Name:      "foo",
+				},
+				Spec: v1alpha1.RepositorySpec{
+					URL:              "https://github.com/fooorg/foo",
+					ConcurrencyLimit: new(1),
+				},
+			},
+			prepare: func(t *testing.T, stdata testclient.Clients) {
+				t.Helper()
+				gvr := pipelinev1.SchemeGroupVersion.WithResource("pipelineruns")
+				admitted := false
+				stdata.Pipeline.PrependReactor("patch", "pipelineruns", func(_ k8stesting.Action) (bool, k8sruntime.Object, error) {
+					if admitted {
+						return false, nil, nil
+					}
+					admitted = true
+					// the queue admits the run between the read and the patch
+					obj, err := stdata.Pipeline.Tracker().Get(gvr, "foo", "pr-foo-2")
+					assert.NilError(t, err)
+					run := obj.(*pipelinev1.PipelineRun).DeepCopy()
+					run.Spec.Status = ""
+					assert.NilError(t, stdata.Pipeline.Tracker().Update(gvr, run, "foo"))
+					return true, nil, apierrors.NewConflict(k8sschema.GroupResource{Resource: "pipelineruns"}, "pr-foo-2", nil)
+				})
+			},
 			cancelledPipelineRuns: map[string]bool{
 				"pr-foo-2": true,
 			},
@@ -1572,6 +1716,9 @@ func TestCancelInProgressMatchingPipelineRun(t *testing.T) {
 				PipelineRuns: tt.pipelineRuns,
 			}
 			stdata, _ := testclient.SeedTestData(t, ctx, tdata)
+			if tt.prepare != nil {
+				tt.prepare(t, stdata)
+			}
 			cs := &params.Run{
 				Clients: clients.Clients{
 					Log:    logger,
@@ -1602,6 +1749,11 @@ func TestCancelInProgressMatchingPipelineRun(t *testing.T) {
 			assert.NilError(t, err)
 
 			for _, pr := range got.Items {
+				// a queued run that never started is hard cancelled, so its finally tasks do not run
+				if _, ok := tt.hardCancelledPipelineRuns[pr.Name]; ok {
+					assert.Equal(t, string(pr.Spec.Status), pipelinev1.PipelineRunSpecStatusCancelled, pr.GetName())
+					continue
+				}
 				// from the list only the ones which are in cancelled map should have cancel status
 				if _, ok := tt.cancelledPipelineRuns[pr.Name]; ok {
 					assert.Equal(t, string(pr.Spec.Status), pipelinev1.PipelineRunSpecStatusCancelledRunFinally, pr.GetName())

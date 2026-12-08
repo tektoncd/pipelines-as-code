@@ -2,6 +2,7 @@ package pipelineascode
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -14,8 +15,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
+	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 
-	"github.com/openshift-pipelines/pipelines-as-code/pkg/action"
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/apis/pipelinesascode/keys"
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/apis/pipelinesascode/v1alpha1"
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/formatting"
@@ -28,10 +30,36 @@ type matchingCond func(pr tektonv1.PipelineRun) bool
 
 func allRuns(_ tektonv1.PipelineRun) bool { return true }
 
-var cancelMergePatch = map[string]any{
-	"spec": map[string]any{
-		"status": tektonv1.PipelineRunSpecStatusCancelledRunFinally,
-	},
+// cancelRun cancels a PipelineRun. A queued run that has never started is
+// hard-cancelled: a gracefully cancelled run runs its finally tasks, and those
+// would run without a concurrency slot. An admitted run is cancelled
+// gracefully. The patch is fenced on the resourceVersion of a fresh read, so
+// an admission that races with the cancel fails the fence and the retry sees
+// the admitted run.
+func (p *PacRun) cancelRun(ctx context.Context, pr *tektonv1.PipelineRun) error {
+	runs := p.run.Clients.Tekton.TektonV1().PipelineRuns(pr.GetNamespace())
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		fresh, err := runs.Get(ctx, pr.GetName(), metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if fresh.IsDone() || fresh.IsCancelled() || fresh.IsGracefullyCancelled() || fresh.IsGracefullyStopped() {
+			return nil
+		}
+		status := tektonv1.PipelineRunSpecStatusCancelledRunFinally
+		if fresh.IsPending() && !fresh.HasStarted() {
+			status = tektonv1.PipelineRunSpecStatusCancelled
+		}
+		patch, err := json.Marshal(map[string]any{
+			"metadata": map[string]any{"resourceVersion": fresh.GetResourceVersion()},
+			"spec":     map[string]any{"status": status},
+		})
+		if err != nil {
+			return err
+		}
+		_, err = runs.Patch(ctx, fresh.GetName(), k8stypes.MergePatchType, patch, metav1.PatchOptions{})
+		return err
+	})
 }
 
 // cancelAllInProgressBelongingToClosedPullRequest cancels all in-progress PipelineRuns
@@ -446,7 +474,7 @@ func (p *PacRun) cancelPipelineRuns(
 		wg.Add(1)
 		go func(ctx context.Context, pr tektonv1.PipelineRun) {
 			defer wg.Done()
-			if _, err := action.PatchPipelineRun(ctx, p.logger, "cancel patch", p.run.Clients.Tekton, &pr, cancelMergePatch); err != nil {
+			if err := p.cancelRun(ctx, &pr); err != nil {
 				errMsg := fmt.Sprintf("failed to cancel pipelineRun %s/%s: %s", pr.GetNamespace(), pr.GetName(), err.Error())
 				p.eventEmitter.EmitMessage(repo, zap.ErrorLevel, "CancelInProgress", errMsg)
 			}
