@@ -24,7 +24,7 @@ import (
 // verifyWebhookRejection asserts that the controller logged the expected rejection
 // reason for a webhook that should have been refused, and that no PipelineRun was
 // created as a result.
-func verifyWebhookRejection(ctx context.Context, t *testing.T, runcnx *params.Run, namespace, rejectionReason string) {
+func verifyDataCenterWebhookRejection(ctx context.Context, t *testing.T, runcnx *params.Run, namespace, rejectionReason string) {
 	t.Helper()
 
 	numLines := int64(300)
@@ -103,7 +103,7 @@ func TestBitbucketDataCenterCloneURLValidation(t *testing.T) {
 			defer resp.Body.Close()
 			t.Logf("Event listener response status: %d", resp.StatusCode)
 
-			verifyWebhookRejection(ctx, t, runcnx, targetNS, tt.rejectionReason)
+			verifyDataCenterWebhookRejection(ctx, t, runcnx, targetNS, tt.rejectionReason)
 			t.Logf("Pull request rejected as expected: %s", tt.rejectionReason)
 		})
 	}
