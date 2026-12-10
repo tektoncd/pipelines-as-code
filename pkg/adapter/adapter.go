@@ -93,9 +93,6 @@ func (l *listener) Start(ctx context.Context) error {
 		adapterPort = envAdapterPort
 	}
 
-	// Start pac config syncer
-	go params.StartConfigSync(ctx, l.run)
-
 	l.logger.Infof("Starting Pipelines as Code version: %s", strings.TrimSpace(versiondata.Version))
 	mux := http.NewServeMux()
 
@@ -122,17 +119,14 @@ func (l *listener) Start(ctx context.Context) error {
 		tlsConf := tlsconfig.LoadFromEnv(os.Getenv)
 		serverTLSConfig, err := tlsConf.ToTLSConfig()
 		if err != nil {
-			l.logger.Warnf("Error parsing TLS configuration: %v, using defaults", err)
-			serverTLSConfig = &tls.Config{
-				NextProtos: []string{"h2", "http/1.1"},
-				MinVersion: tls.VersionTLS12,
-			}
-		} else {
-			l.logger.Infof("TLS Configuration: MinVersion=%s, CipherSuites=[%s], CurvePreferences=[%s]",
-				tlsconfig.GetTLSVersionName(serverTLSConfig.MinVersion),
-				tlsconfig.FormatCipherSuites(serverTLSConfig.CipherSuites),
-				tlsconfig.FormatCurvePreferences(serverTLSConfig.CurvePreferences))
+			// Do not fall back to a default TLS policy: that would silently drop
+			// any other administrator restrictions. Refuse to start instead.
+			return fmt.Errorf("invalid TLS configuration, refusing to start listener: %w", err)
 		}
+		l.logger.Infof("TLS Configuration: MinVersion=%s, CipherSuites=[%s], CurvePreferences=[%s]",
+			tlsconfig.GetTLSVersionName(serverTLSConfig.MinVersion),
+			tlsconfig.FormatCipherSuites(serverTLSConfig.CipherSuites),
+			tlsconfig.FormatCurvePreferences(serverTLSConfig.CurvePreferences))
 
 		cert, err := tls.LoadX509KeyPair(tlsCertFile, tlsKeyFile)
 		if err != nil {
@@ -141,6 +135,9 @@ func (l *listener) Start(ctx context.Context) error {
 		serverTLSConfig.Certificates = []tls.Certificate{cert}
 		srv.TLSConfig = serverTLSConfig
 	}
+
+	// Start pac config syncer only once the listener configuration is valid
+	go params.StartConfigSync(ctx, l.run)
 
 	// Shut the server down gracefully when the context is cancelled
 	// (SIGTERM/SIGINT via knative signals), so the process exits cleanly

@@ -520,6 +520,72 @@ func TestStartGracefulShutdown(t *testing.T) {
 	}
 }
 
+func TestStartRefusesInvalidTLSConfig(t *testing.T) {
+	const ns = "pipelinesascode"
+	const secretName = "pac-tls"
+
+	tests := []struct {
+		name        string
+		minVersion  string
+		cipherSuite string
+		curves      string
+		wantErr     string
+	}{
+		{
+			name:        "malformed min version with otherwise strict settings",
+			minVersion:  "bogus",
+			cipherSuite: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+			curves:      "X25519",
+			wantErr:     "invalid TLS_MIN_VERSION",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defer env.PatchAll(t, map[string]string{
+				"SYSTEM_NAMESPACE":      ns,
+				"PAC_CONTROLLER_PORT":   "0",
+				"TLS_SECRET_NAME":       secretName,
+				"TLS_KEY":               "key",
+				"TLS_CERT":              "cert",
+				"TLS_MIN_VERSION":       tt.minVersion,
+				"TLS_CIPHER_SUITES":     tt.cipherSuite,
+				"TLS_CURVE_PREFERENCES": tt.curves,
+			})()
+
+			ctx, _ := rtesting.SetupFakeContext(t)
+			// Bounded so that a listener which wrongly starts returns instead of blocking.
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+
+			cs, _ := testclient.SeedTestData(t, ctx, testclient.Data{
+				Secret: []*corev1.Secret{{
+					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: ns},
+					Data: map[string][]byte{
+						"key":  []byte("key"),
+						"cert": []byte("cert"),
+					},
+				}},
+			})
+			log, _ := logger.GetLogger()
+			l := &listener{
+				logger: log,
+				run: &params.Run{
+					Clients: clients.Clients{Kube: cs.Kube, Log: log},
+					Info: info.Info{
+						Pac:        &info.PacOpts{Settings: settings.Settings{}},
+						Kube:       &info.KubeOpts{Namespace: ns},
+						Controller: &info.ControllerInfo{Configmap: "pipelines-as-code"},
+					},
+				},
+			}
+
+			err := l.Start(ctx)
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
 func TestGetProviderEventIDFromHeader(t *testing.T) {
 	tests := []struct {
 		name   string
