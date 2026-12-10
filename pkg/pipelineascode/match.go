@@ -37,6 +37,11 @@ func (p *PacRun) matchRepoPR(ctx context.Context) ([]matcher.Match, map[string]*
 		return nil, nil, repo, nil
 	}
 
+	if p.noPipelineRuns {
+		p.debugf("matchRepoPR: no pipelineruns in .tekton, skipping match")
+		return nil, nil, repo, nil
+	}
+
 	if p.event.CancelPipelineRuns {
 		p.debugf("matchRepoPR: cancel pipeline runs requested, skipping match")
 		return nil, nil, repo, p.cancelPipelineRunsOpsComment(ctx, repo)
@@ -113,6 +118,14 @@ func (p *PacRun) verifyRepoAndUser(ctx context.Context) (*v1alpha1.Repository, e
 	// on push we don't need to check the policy since the user has pushed to the repo so it has access to it.
 	// on comment we skip it for now, we are going to check later on
 	if p.event.TriggerTarget != triggertype.Push && p.event.EventType != opscomments.NoOpsCommentEventType.String() {
+		// Without any .tekton pipeline run there is nothing to approve: don't request
+		// /ok-to-test nor create any check run, the event ends silently. A cancel
+		// is not skipped: it still needs the access check before it cancels runs.
+		if !p.event.CancelPipelineRuns && !p.hasPipelineRunTemplates(ctx, repo) {
+			p.debugf("verifyRepoAndUser: no .tekton pipelineruns found, skipping access check")
+			p.noPipelineRuns = true
+			return repo, nil
+		}
 		p.debugf("verifyRepoAndUser: checking access for trigger target=%s event_type=%s", p.event.TriggerTarget, p.event.EventType)
 		status := providerstatus.StatusOpts{
 			Status:       queuedStatus,
@@ -143,6 +156,46 @@ func (p *PacRun) verifyRepoAndUser(ctx context.Context) (*v1alpha1.Repository, e
 	return repo, nil
 }
 
+// tektonDirFetch is the outcome of fetching the .tekton directory for an event.
+type tektonDirFetch struct {
+	templates string
+	err       error
+}
+
+// fetchTektonDir returns the .tekton directory of the event. It asks the provider
+// once per event, so the access check and the matching share the same result,
+// including an empty one or an error.
+func (p *PacRun) fetchTektonDir(ctx context.Context, repo *v1alpha1.Repository) (string, error) {
+	if p.tektonDirFetched == nil {
+		templates, err := p.vcx.GetTektonDir(ctx, p.event, tektonDir, pipelineRunProvenance(repo))
+		p.tektonDirFetched = &tektonDirFetch{templates: templates, err: err}
+	}
+	return p.tektonDirFetched.templates, p.tektonDirFetched.err
+}
+
+// hasPipelineRunTemplates reports whether the .tekton directory holds a PipelineRun
+// that could run. A missing directory, or one with only Tasks and Pipelines, has
+// nothing to run. When it cannot be fetched or parsed it reports true, so the
+// usual checks still run.
+func (p *PacRun) hasPipelineRunTemplates(ctx context.Context, repo *v1alpha1.Repository) bool {
+	rawTemplates, err := p.fetchTektonDir(ctx, repo)
+	if err != nil {
+		p.debugf("hasPipelineRunTemplates: GetTektonDir returned error: %v", err)
+		return true
+	}
+	if rawTemplates == "" {
+		return false
+	}
+	types, err := resolve.ReadTektonTypes(ctx, p.logger, rawTemplates)
+	if err != nil {
+		p.debugf("hasPipelineRunTemplates: ReadTektonTypes returned error: %v", err)
+		return true
+	}
+	// a document that does not decode may be a broken PipelineRun: keep the
+	// usual checks, so that it gets reported as before
+	return len(types.PipelineRuns) > 0 || len(types.ValidationErrors) > 0
+}
+
 // pipelineRunProvenance returns where the .tekton directory is fetched from:
 // the repository setting, "source" by default.
 func pipelineRunProvenance(repo *v1alpha1.Repository) string {
@@ -157,7 +210,7 @@ func (p *PacRun) getPipelineRunsFromRepo(ctx context.Context, repo *v1alpha1.Rep
 	provenance := pipelineRunProvenance(repo)
 	repositoryRevision := getRepositoryRevisionForProvenance(p.event, provenance)
 	p.debugf("getPipelineRunsFromRepo: repo=%s/%s provenance=%s", repo.GetNamespace(), repo.GetName(), provenance)
-	rawTemplates, err := p.vcx.GetTektonDir(ctx, p.event, tektonDir, provenance)
+	rawTemplates, err := p.fetchTektonDir(ctx, repo)
 	if err != nil && p.event.TriggerTarget == triggertype.PullRequest && strings.Contains(err.Error(), "error unmarshalling yaml file") {
 		// make the error a bit more friendly for users who don't know what marshalling or intricacies of the yaml parser works
 		// format is "error unmarshalling yaml file pr-bad-format.yaml: yaml: line 3: could not find expected ':'"
@@ -185,13 +238,6 @@ func (p *PacRun) getPipelineRunsFromRepo(ctx context.Context, repo *v1alpha1.Rep
 		p.debugf("getPipelineRunsFromRepo: GetTektonDir returned error: %v", err)
 	} else {
 		p.debugf("getPipelineRunsFromRepo: fetched templates length=%d", len(rawTemplates))
-	}
-
-	if rawTemplates == "" && p.event.EventType == opscomments.OkToTestCommentEventType.String() {
-		err = p.createNeutralStatus(ctx, ".tekton directory not found", tektonDirMissingError)
-		if err != nil {
-			p.eventEmitter.EmitMessage(nil, zap.ErrorLevel, "RepositoryCreateStatus", err.Error())
-		}
 	}
 
 	// This is for push event error logging because we can't create comment for yaml validation errors on push
