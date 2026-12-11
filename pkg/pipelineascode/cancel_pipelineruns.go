@@ -178,7 +178,9 @@ func (p *PacRun) cancelInProgressMatchingPipelineRun(ctx context.Context, matchP
 			}
 		}
 
-		return pr.GetName() != matchPR.GetName()
+		// only runs older than ours: two events for the same pull request
+		// handled at once would otherwise each cancel the other's run
+		return pr.GetName() != matchPR.GetName() && supersedes(*matchPR, pr)
 	}
 	superseded := []tektonv1.PipelineRun{}
 	for _, pr := range prs.Items {
@@ -228,6 +230,17 @@ func (p *PacRun) cancelInProgressMatchingPipelineRun(ctx context.Context, matchP
 		inScope,
 	)
 	return nil
+}
+
+// supersedes reports whether run a supersedes run b: a was created after b,
+// or in the same second with a name that sorts first. CreationTimestamp
+// only has one-second resolution, so the name breaks the tie, and every
+// handler orders the same two runs the same way.
+func supersedes(a, b tektonv1.PipelineRun) bool {
+	if a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.GetName() < b.GetName()
+	}
+	return b.CreationTimestamp.Before(&a.CreationTimestamp)
 }
 
 // staleFollowUps are the pending follow-up IDs to cancel on a run.

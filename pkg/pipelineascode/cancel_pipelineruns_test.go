@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/apis/pipelinesascode/keys"
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/apis/pipelinesascode/v1alpha1"
@@ -1412,6 +1413,98 @@ func TestCancelInProgressMatchingPipelineRun(t *testing.T) {
 				assert.Assert(t, len(catcher.FilterMessageSnippet(tt.wantLog).TakeAll()) > 0, fmt.Sprintf("could not find log message: got %+v", catcher.TakeAll()))
 			}
 		})
+	}
+}
+
+// TestCancelInProgressConcurrentEventsKeepOneRun handles two events for the
+// same pull request whose runs both exist before either handler cancels:
+// each handler must leave the run that supersedes its own, so exactly one
+// run survives whichever handler gets there first.
+func TestCancelInProgressConcurrentEventsKeepOneRun(t *testing.T) {
+	created := metav1.Date(2026, 12, 8, 18, 58, 1, 0, time.UTC)
+	later := metav1.NewTime(created.Add(3 * time.Second))
+	tests := []struct {
+		name         string
+		runs         []*pipelinev1.PipelineRun
+		handleOrder  []string
+		wantSurvivor string
+	}{
+		{
+			name:         "the newer run survives when the older event is handled first",
+			runs:         []*pipelinev1.PipelineRun{cancelInProgressRun("pr-foo-older", created), cancelInProgressRun("pr-foo-newer", later)},
+			handleOrder:  []string{"pr-foo-older", "pr-foo-newer"},
+			wantSurvivor: "pr-foo-newer",
+		},
+		{
+			name:         "the newer run survives when the newer event is handled first",
+			runs:         []*pipelinev1.PipelineRun{cancelInProgressRun("pr-foo-older", created), cancelInProgressRun("pr-foo-newer", later)},
+			handleOrder:  []string{"pr-foo-newer", "pr-foo-older"},
+			wantSurvivor: "pr-foo-newer",
+		},
+		{
+			name:         "runs created in the same second keep the one whose name sorts first",
+			runs:         []*pipelinev1.PipelineRun{cancelInProgressRun("pr-foo-bbbbb", created), cancelInProgressRun("pr-foo-aaaaa", created)},
+			handleOrder:  []string{"pr-foo-bbbbb", "pr-foo-aaaaa"},
+			wantSurvivor: "pr-foo-aaaaa",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _ := rtesting.SetupFakeContext(t)
+			stdata, _ := testclient.SeedTestData(t, ctx, testclient.Data{PipelineRuns: tt.runs})
+			logger := zap.NewNop().Sugar()
+			cs := &params.Run{
+				Clients: clients.Clients{
+					Log:    logger,
+					Tekton: stdata.Pipeline,
+					Kube:   stdata.Kube,
+				},
+			}
+			event := &info.Event{
+				Repository:        "foo",
+				SHA:               "foosha",
+				HeadBranch:        "head",
+				EventType:         string(triggertype.PullRequest),
+				TriggerTarget:     triggertype.PullRequest,
+				PullRequestNumber: pullReqNumber,
+			}
+			// each handler holds the run it created, as read before the
+			// other handler cancelled anything
+			ownRun := map[string]*pipelinev1.PipelineRun{}
+			for _, run := range tt.runs {
+				ownRun[run.GetName()] = run
+			}
+			for _, name := range tt.handleOrder {
+				pac := NewPacs(event, nil, cs, &info.PacOpts{}, nil, logger, nil)
+				assert.NilError(t, pac.cancelInProgressMatchingPipelineRun(ctx, ownRun[name], fooRepo))
+			}
+
+			got, err := cs.Clients.Tekton.TektonV1().PipelineRuns("foo").List(ctx, metav1.ListOptions{})
+			assert.NilError(t, err)
+			for _, pr := range got.Items {
+				cancelled := string(pr.Spec.Status) == pipelinev1.PipelineRunSpecStatusCancelledRunFinally
+				assert.Equal(t, cancelled, pr.GetName() != tt.wantSurvivor, "%s cancelled=%t", pr.GetName(), cancelled)
+			}
+		})
+	}
+}
+
+// cancelInProgressRun is a pull request run of pr-foo on branch head with
+// cancel-in-progress on, created at the given time.
+func cancelInProgressRun(name string, created metav1.Time) *pipelinev1.PipelineRun {
+	return &pipelinev1.PipelineRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              name,
+			Namespace:         "foo",
+			CreationTimestamp: created,
+			Labels:            fooRepoLabels,
+			Annotations: map[string]string{
+				keys.CancelInProgress: "true",
+				keys.OriginalPRName:   "pr-foo",
+				keys.Repository:       "foo",
+				keys.SourceBranch:     "head",
+			},
+		},
 	}
 }
 
