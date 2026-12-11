@@ -22,6 +22,75 @@ import (
 	rtesting "knative.dev/pkg/reconciler/testing"
 )
 
+func TestReconcilerAdmitMetadataOnlyUpdate(t *testing.T) {
+	tests := []struct {
+		name       string
+		username   string
+		changeSpec bool
+		allowed    bool
+		result     string
+	}{
+		{
+			name:     "allow garbage collector metadata-only update without PipelineRun permission",
+			username: "system:serviceaccount:kube-system:generic-garbage-collector",
+			allowed:  true,
+		},
+		{
+			name:     "deny other user metadata-only update without PipelineRun permission",
+			username: "unauthorized-user",
+			allowed:  false,
+			result:   "user unauthorized-user does not have permission to create PipelineRuns in namespace gc-test",
+		},
+		{
+			name:       "deny garbage collector update that changes the spec without PipelineRun permission",
+			username:   "system:serviceaccount:kube-system:generic-garbage-collector",
+			changeSpec: true,
+			allowed:    false,
+			result:     "user system:serviceaccount:kube-system:generic-garbage-collector does not have permission to create PipelineRuns in namespace gc-test",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _ := rtesting.SetupFakeContext(t)
+			stdata, _ := testclient.SeedTestData(t, ctx, testclient.Data{})
+
+			r := reconciler{
+				pacLister: stdata.RepositoryLister,
+				client:    stdata.Kube,
+			}
+
+			oldRepo := testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+				Name:             "shared",
+				InstallNamespace: "gc-test",
+				URL:              "https://github.com/owner/repo",
+			})
+			newRepo := oldRepo.DeepCopy()
+			newRepo.Finalizers = []string{"foregroundDeletion"}
+			if tt.changeSpec {
+				newRepo.Spec.URL = "https://github.com/owner/other"
+			}
+
+			oldRaw, err := json.Marshal(oldRepo)
+			assert.NilError(t, err)
+			newRaw, err := json.Marshal(newRepo)
+			assert.NilError(t, err)
+			req := &v1.AdmissionRequest{
+				Operation: v1.Update,
+				Namespace: "gc-test",
+				UserInfo:  authenticationv1.UserInfo{Username: tt.username},
+				Object:    runtime.RawExtension{Raw: newRaw},
+				OldObject: runtime.RawExtension{Raw: oldRaw},
+			}
+			res := r.Admit(ctx, req)
+
+			assert.Equal(t, res.Allowed, tt.allowed)
+			if !res.Allowed {
+				assert.Equal(t, res.Result.Message, tt.result)
+			}
+		})
+	}
+}
+
 func TestReconcilerAdmit(t *testing.T) {
 	globalNamespace := "globalNamespace"
 	envRemove := env.PatchAll(t, map[string]string{"SYSTEM_NAMESPACE": globalNamespace})

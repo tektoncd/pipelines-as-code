@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -56,12 +57,17 @@ func (ac *reconciler) Admit(ctx context.Context, request *v1.AdmissionRequest) *
 			return webhook.MakeErrorStatus("%s", err.Error())
 		}
 
-		allowed, err := ac.canCreatePipelineRuns(ctx, request)
-		if err != nil {
-			return webhook.MakeErrorStatus("validation failed: %v", err)
-		}
-		if !allowed {
-			return webhook.MakeErrorStatus("user %s does not have permission to create PipelineRuns in namespace %s", request.UserInfo.Username, request.Namespace)
+		// Metadata-only updates (ownerReferences, finalizers, labels) do not change
+		// where the Repository points, so they skip the PipelineRun permission
+		// check. Otherwise the garbage collector cannot clean up its own fields.
+		if !isSpecUnchangedUpdate(request, &repo) {
+			allowed, err := ac.canCreatePipelineRuns(ctx, request)
+			if err != nil {
+				return webhook.MakeErrorStatus("validation failed: %v", err)
+			}
+			if !allowed {
+				return webhook.MakeErrorStatus("user %s does not have permission to create PipelineRuns in namespace %s", request.UserInfo.Username, request.Namespace)
+			}
 		}
 	}
 
@@ -79,6 +85,24 @@ func (ac *reconciler) Admit(ctx context.Context, request *v1.AdmissionRequest) *
 	}
 
 	return &v1.AdmissionResponse{Allowed: true}
+}
+
+// garbageCollectorUsername is the service account the Kubernetes garbage
+// collector runs as. Only its metadata-only updates skip the PipelineRun check.
+const garbageCollectorUsername = "system:serviceaccount:kube-system:generic-garbage-collector"
+
+// isSpecUnchangedUpdate returns true when the request is an UPDATE by the
+// garbage collector whose new spec is identical to the old one. Anything that
+// cannot be decoded is treated as a change so the stricter check still applies.
+func isSpecUnchangedUpdate(request *v1.AdmissionRequest, repo *v1alpha1.Repository) bool {
+	if request.Operation != v1.Update || request.UserInfo.Username != garbageCollectorUsername || len(request.OldObject.Raw) == 0 {
+		return false
+	}
+	oldRepo := v1alpha1.Repository{}
+	if _, _, err := universalDeserializer.Decode(request.OldObject.Raw, nil, &oldRepo); err != nil {
+		return false
+	}
+	return reflect.DeepEqual(oldRepo.Spec, repo.Spec)
 }
 
 func (ac *reconciler) canCreatePipelineRuns(ctx context.Context, request *v1.AdmissionRequest) (bool, error) {
