@@ -79,7 +79,7 @@ func TestMaxConcurrency(t *testing.T) {
 			wantNames: []string{"b"},
 		},
 		{
-			name: "an unfinished run is assumed to run until the last end seen",
+			name: "an unfinished run is assumed to run past the last timestamp seen",
 			prs: []v1.PipelineRun{
 				pr("a", at(0), nil),
 				pr("b", at(10), at(30)),
@@ -96,6 +96,63 @@ func TestMaxConcurrency(t *testing.T) {
 			},
 			wantPeak:  3,
 			wantNames: []string{"a", "b", "c"},
+		},
+		{
+			name: "the last run to start is still running",
+			prs: []v1.PipelineRun{
+				pr("a", at(0), nil),
+				pr("b", at(300), nil),
+			},
+			wantPeak:  2,
+			wantNames: []string{"a", "b"},
+		},
+		{
+			name:      "a single run still running is counted",
+			prs:       []v1.PipelineRun{pr("a", at(0), nil)},
+			wantPeak:  1,
+			wantNames: []string{"a"},
+		},
+		{
+			name: "several runs still running alongside finished ones",
+			prs: []v1.PipelineRun{
+				pr("a", at(0), at(10)),
+				pr("b", at(5), at(8)),
+				pr("c", at(20), nil),
+				pr("d", at(30), nil),
+				pr("e", at(35), nil),
+			},
+			wantPeak:  3,
+			wantNames: []string{"c", "d", "e"},
+		},
+		{
+			name: "all runs still running, two started in the same second",
+			prs: []v1.PipelineRun{
+				pr("a", at(0), nil),
+				pr("b", at(10), nil),
+				pr("c", at(10), nil),
+			},
+			wantPeak:  3,
+			wantNames: []string{"a", "b", "c"},
+		},
+		{
+			name: "runs still running in out of order input",
+			prs: []v1.PipelineRun{
+				pr("c", at(20), nil),
+				pr("d", at(5), at(8)),
+				pr("a", at(0), nil),
+				pr("b", at(10), nil),
+			},
+			wantPeak:  3,
+			wantNames: []string{"a", "b", "c"},
+		},
+		{
+			name: "a run still running that starts as the last one finishes does not overlap it",
+			prs: []v1.PipelineRun{
+				pr("a", at(0), at(10)),
+				pr("b", at(10), nil),
+			},
+			wantPeak:  1,
+			wantNames: []string{"a"},
 		},
 	}
 
