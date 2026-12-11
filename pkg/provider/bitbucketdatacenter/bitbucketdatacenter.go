@@ -233,7 +233,11 @@ func (v *Provider) GetTektonDir(ctx context.Context, event *info.Event, path, pr
 	var fileEntries []*scm.FileEntry
 	opts := &scm.ListOptions{Page: 1, Size: apiResponseLimit}
 	for {
-		entries, _, err := v.Client().Contents.List(ctx, orgAndRepo, path, at, opts)
+		entries, res, err := v.Client().Contents.List(ctx, orgAndRepo, path, at, opts)
+		// a missing directory is not an error: it has no templates
+		if res != nil && res.Status == http.StatusNotFound {
+			return "", nil
+		}
 		if err != nil {
 			return "", fmt.Errorf("cannot list content of %s directory: %w", path, err)
 		}

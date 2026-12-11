@@ -780,11 +780,12 @@ func (v *Provider) GetTektonDir(_ context.Context, event *info.Event, path, prov
 
 	for {
 		objects, resp, err := v.Client().Repositories.ListTree(v.sourceProjectID, opt, options...)
-		if err != nil {
-			return "", fmt.Errorf("failed to list %s dir: %w", path, err)
-		}
+		// a missing directory is not an error: the client returns the 404 response along with its error
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
 			return "", nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("failed to list %s dir: %w", path, err)
 		}
 
 		nodes = append(nodes, objects...)

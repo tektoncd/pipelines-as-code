@@ -2033,6 +2033,7 @@ func TestGetTektonDir(t *testing.T) {
 		wantStr              string
 		wantErr              string
 		wantTreeAPIErr       bool
+		wantTreeNotFound     bool
 		wantFilesAPIErr      bool
 		wantClient           bool
 		prcontent            string
@@ -2258,6 +2259,21 @@ func TestGetTektonDir(t *testing.T) {
 			wantErr:        "failed to list .tekton dir",
 		},
 		{
+			name: "list tekton dir not found returns no error",
+			args: args{
+				path: ".tekton",
+				event: &info.Event{
+					SHA:        "abc123",
+					HeadBranch: "main",
+				},
+			},
+			fields: fields{
+				sourceProjectID: 100,
+			},
+			wantClient:       true,
+			wantTreeNotFound: true,
+		},
+		{
 			name:      "get file raw api call error",
 			prcontent: strings.TrimPrefix(string(samplePR), "---"),
 			args: args{
@@ -2296,7 +2312,12 @@ func TestGetTektonDir(t *testing.T) {
 				} else if tt.wantRevision != "" {
 					muxbranch = tt.wantRevision
 				}
-				if tt.args.path != "" && tt.prcontent != "" {
+				if tt.wantTreeNotFound {
+					mux.HandleFunc(fmt.Sprintf("/projects/%d/repository/tree", tt.fields.sourceProjectID), func(rw http.ResponseWriter, _ *http.Request) {
+						rw.WriteHeader(http.StatusNotFound)
+						fmt.Fprint(rw, `{"message": "404 Tree Not Found"}`)
+					})
+				} else if tt.args.path != "" && tt.prcontent != "" {
 					thelp.MuxListTektonDir(t, mux, tt.fields.sourceProjectID, muxbranch, tt.prcontent, tt.wantTreeAPIErr, tt.wantFilesAPIErr)
 				}
 				defer tearDown()
@@ -2307,6 +2328,10 @@ func TestGetTektonDir(t *testing.T) {
 				assert.Assert(t, err != nil, "expected error %s, got %v", tt.wantErr, err)
 				assert.ErrorContains(t, err, tt.wantErr)
 				return
+			}
+			if tt.wantTreeNotFound {
+				assert.NilError(t, err)
+				assert.Equal(t, "", got)
 			}
 			if tt.wantStr != "" {
 				assert.Assert(t, strings.Contains(got, tt.wantStr), "%s is not in %s", tt.wantStr, got)
