@@ -24,11 +24,17 @@ import (
 )
 
 func PushFilesToRef(ctx context.Context, client *github.Client, commitMessage, baseBranch, targetRef, owner, repo string, files map[string]string) (string, *github.Reference, error) {
-	maintree, _, err := client.Git.GetTree(ctx, owner, repo, baseBranch, false)
+	ref, _, err := client.Git.GetRef(ctx, owner, repo, "heads/"+baseBranch)
+	if err != nil {
+		return "", nil, fmt.Errorf("error getting base ref: %w", err)
+	}
+	baseCommitSHA := ref.GetObject().GetSHA()
+
+	maintree, _, err := client.Git.GetTree(ctx, owner, repo, baseCommitSHA, false)
 	if err != nil {
 		return "", nil, fmt.Errorf("error getting tree: %w", err)
 	}
-	mainSha := maintree.GetSHA()
+	baseTreeSHA := maintree.GetSHA()
 	entries := []*github.TreeEntry{}
 	defaultMode := "100644"
 	for path, fcontent := range files {
@@ -52,7 +58,7 @@ func PushFilesToRef(ctx context.Context, client *github.Client, commitMessage, b
 			})
 	}
 
-	tree, _, err := client.Git.CreateTree(ctx, owner, repo, mainSha, entries)
+	tree, _, err := client.Git.CreateTree(ctx, owner, repo, baseTreeSHA, entries)
 	if err != nil {
 		return "", nil, err
 	}
@@ -68,7 +74,7 @@ func PushFilesToRef(ctx context.Context, client *github.Client, commitMessage, b
 		Tree:    tree,
 		Parents: []*github.Commit{
 			{
-				SHA: &mainSha,
+				SHA: &baseCommitSHA,
 			},
 		},
 	}, &github.CreateCommitOptions{})
