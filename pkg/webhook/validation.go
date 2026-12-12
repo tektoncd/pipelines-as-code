@@ -14,6 +14,7 @@ import (
 	pipeline "github.com/tektoncd/pipeline/pkg/apis/pipeline"
 	v1 "k8s.io/api/admission/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -42,6 +43,11 @@ func (ac *reconciler) Admit(ctx context.Context, request *v1.AdmissionRequest) *
 		return webhook.MakeErrorStatus("validation failed: %v", err)
 	}
 
+	requiresPRCreatePermission, err := shouldCheckPRCreatePermission(request, &repo)
+	if err != nil {
+		return webhook.MakeErrorStatus("validation failed: %v", err)
+	}
+
 	// Check that if we have a URL set only for non global repository which can be set as empty.
 	if repo.GetNamespace() != os.Getenv("SYSTEM_NAMESPACE") {
 		if repo.Spec.URL == "" {
@@ -56,12 +62,14 @@ func (ac *reconciler) Admit(ctx context.Context, request *v1.AdmissionRequest) *
 			return webhook.MakeErrorStatus("%s", err.Error())
 		}
 
-		allowed, err := ac.canCreatePipelineRuns(ctx, request)
-		if err != nil {
-			return webhook.MakeErrorStatus("validation failed: %v", err)
-		}
-		if !allowed {
-			return webhook.MakeErrorStatus("user %s does not have permission to create PipelineRuns in namespace %s", request.UserInfo.Username, request.Namespace)
+		if requiresPRCreatePermission {
+			allowed, err := ac.canCreatePipelineRuns(ctx, request)
+			if err != nil {
+				return webhook.MakeErrorStatus("validation failed: %v", err)
+			}
+			if !allowed {
+				return webhook.MakeErrorStatus("user %s does not have permission to create PipelineRuns in namespace %s", request.UserInfo.Username, request.Namespace)
+			}
 		}
 	}
 
@@ -79,6 +87,24 @@ func (ac *reconciler) Admit(ctx context.Context, request *v1.AdmissionRequest) *
 	}
 
 	return &v1.AdmissionResponse{Allowed: true}
+}
+
+func shouldCheckPRCreatePermission(request *v1.AdmissionRequest, repo *v1alpha1.Repository) (bool, error) {
+	switch request.Operation {
+	case v1.Create:
+		return true, nil
+	case v1.Update:
+		if len(request.OldObject.Raw) == 0 {
+			return false, fmt.Errorf("old repository is missing")
+		}
+		oldRepo := v1alpha1.Repository{}
+		if _, _, err := universalDeserializer.Decode(request.OldObject.Raw, nil, &oldRepo); err != nil {
+			return false, fmt.Errorf("failed to decode old repository: %w", err)
+		}
+		return !equality.Semantic.DeepEqual(oldRepo.Spec, repo.Spec), nil
+	default:
+		return false, fmt.Errorf("unsupported admission operation %s", request.Operation)
+	}
 }
 
 func (ac *reconciler) canCreatePipelineRuns(ctx context.Context, request *v1.AdmissionRequest) (bool, error) {
