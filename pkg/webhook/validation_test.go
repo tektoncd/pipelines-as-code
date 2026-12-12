@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/apis/pipelinesascode/v1alpha1"
@@ -16,6 +17,7 @@ import (
 	v1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -39,12 +41,18 @@ func TestReconcilerAdmit(t *testing.T) {
 		Status: authorizationv1.SubjectAccessReviewStatus{Allowed: true},
 	}
 	tests := []struct {
-		name    string
-		repo    *v1alpha1.Repository
-		allowed bool
-		result  string
-		sars    []*authorizationv1.SubjectAccessReview
-		setup   func(*v1alpha1.Repository)
+		name           string
+		repo           *v1alpha1.Repository
+		oldRepo        *v1alpha1.Repository
+		oldObjectRaw   []byte
+		operation      v1.Operation
+		username       string
+		allowed        bool
+		result         string
+		resultContains string
+		wantSAR        int
+		sars           []*authorizationv1.SubjectAccessReview
+		setup          func(*v1alpha1.Repository)
 	}{
 		{
 			name: "allow",
@@ -53,8 +61,10 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "https://github.com/openshift-pipelines/pipelines-as-code",
 			}),
-			allowed: true,
-			result:  "",
+			operation: v1.Create,
+			allowed:   true,
+			result:    "",
+			wantSAR:   1,
 		},
 		{
 			name: "no http or https",
@@ -63,8 +73,9 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "foobar",
 			}),
-			allowed: false,
-			result:  "URL scheme must be http or https",
+			operation: v1.Create,
+			allowed:   false,
+			result:    "URL scheme must be http or https",
 		},
 		{
 			name: "missing url",
@@ -72,8 +83,9 @@ func TestReconcilerAdmit(t *testing.T) {
 				Name:             "test-run",
 				InstallNamespace: "namespace",
 			}),
-			allowed: false,
-			result:  "URL must be set",
+			operation: v1.Create,
+			allowed:   false,
+			result:    "URL must be set",
 		},
 		{
 			name: "no http or https for global namespace allowed",
@@ -82,8 +94,9 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: globalNamespace,
 				URL:              "foobar",
 			}),
-			allowed: true,
-			result:  "URL scheme must be http or https",
+			operation: v1.Create,
+			allowed:   true,
+			result:    "URL scheme must be http or https",
 		},
 		{
 			name: "bad url",
@@ -92,8 +105,9 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "h t t p s://github.com/openshift-pipelines/pipelines-as-code", // nolint: dupword
 			}),
-			allowed: false,
-			result:  `invalid URL format: parse "h t t p s://github.com/openshift-pipelines/pipelines-as-code": first path segment in URL cannot contain colon`, // nolint: dupword
+			operation: v1.Create,
+			allowed:   false,
+			result:    `invalid URL format: parse "h t t p s://github.com/openshift-pipelines/pipelines-as-code": first path segment in URL cannot contain colon`, // nolint: dupword
 		},
 		{
 			name: "bad url for global namespace allowed",
@@ -102,8 +116,9 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: globalNamespace,
 				URL:              "h t t p s://github.com/openshift-pipelines/pipelines-as-code", // nolint: dupword
 			}),
-			allowed: true,
-			result:  `invalid URL format: parse "h t t p s://github.com/openshift-pipelines/pipelines-as-code": first path segment in URL cannot contain colon`, // nolint: dupword
+			operation: v1.Create,
+			allowed:   true,
+			result:    `invalid URL format: parse "h t t p s://github.com/openshift-pipelines/pipelines-as-code": first path segment in URL cannot contain colon`, // nolint: dupword
 		},
 		{
 			name: "reject",
@@ -112,8 +127,10 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "https://pac.test/already/installed",
 			}),
-			allowed: false,
-			result:  "repository already exists with URL: https://pac.test/already/installed",
+			operation: v1.Create,
+			allowed:   false,
+			result:    "repository already exists with URL: https://pac.test/already/installed",
+			wantSAR:   1,
 		},
 		{
 			name: "allow as it is be update to existing repo",
@@ -122,7 +139,13 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "https://pac.test/already/installed",
 			}),
-			allowed: true,
+			oldRepo: testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+				Name:             "test-repo-already-installed",
+				InstallNamespace: "namespace",
+				URL:              "https://pac.test/already/installed",
+			}),
+			operation: v1.Update,
+			allowed:   true,
 		},
 		{
 			name: "reject as repo namespace different",
@@ -131,6 +154,7 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "test",
 				URL:              "https://pac.test/already/installed",
 			}),
+			operation: v1.Create,
 			sars: []*authorizationv1.SubjectAccessReview{
 				{
 					Spec: authorizationv1.SubjectAccessReviewSpec{
@@ -147,6 +171,7 @@ func TestReconcilerAdmit(t *testing.T) {
 			},
 			allowed: false,
 			result:  "repository already exists with URL: https://pac.test/already/installed",
+			wantSAR: 1,
 		},
 		{
 			name: "reject github.com URL with subgroup, GitHub auto-detected",
@@ -155,8 +180,9 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "https://github.com/owner/repo/subgroup",
 			}),
-			allowed: false,
-			result:  "github repository URL must follow https://github.com/org/repo format without subgroups (found 3 path segments, expected 2): https://github.com/owner/repo/subgroup",
+			operation: v1.Create,
+			allowed:   false,
+			result:    "github repository URL must follow https://github.com/org/repo format without subgroups (found 3 path segments, expected 2): https://github.com/owner/repo/subgroup",
 		},
 		{
 			name: "allow github.com URL with correct format, GitHub auto-detected",
@@ -165,7 +191,9 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "https://github.com/owner/repo",
 			}),
-			allowed: true,
+			operation: v1.Create,
+			allowed:   true,
+			wantSAR:   1,
 		},
 		{
 			name: "reject GitHub repository URL with subgroup",
@@ -175,8 +203,9 @@ func TestReconcilerAdmit(t *testing.T) {
 				URL:              "https://ghe.pipelinesascode.com/owner/repo/subgroup",
 				GitProviderType:  "github",
 			}),
-			allowed: false,
-			result:  "github repository URL must follow https://github.com/org/repo format without subgroups (found 3 path segments, expected 2): https://ghe.pipelinesascode.com/owner/repo/subgroup",
+			operation: v1.Create,
+			allowed:   false,
+			result:    "github repository URL must follow https://github.com/org/repo format without subgroups (found 3 path segments, expected 2): https://ghe.pipelinesascode.com/owner/repo/subgroup",
 		},
 		{
 			name: "reject GitHub repository URL with multiple subgroups",
@@ -185,8 +214,9 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "https://github.com/owner/repo/subgroup/extra",
 			}),
-			allowed: false,
-			result:  "github repository URL must follow https://github.com/org/repo format without subgroups (found 4 path segments, expected 2): https://github.com/owner/repo/subgroup/extra",
+			operation: v1.Create,
+			allowed:   false,
+			result:    "github repository URL must follow https://github.com/org/repo format without subgroups (found 4 path segments, expected 2): https://github.com/owner/repo/subgroup/extra",
 		},
 		{
 			name: "allow GitLab repository URL with subgroups",
@@ -195,7 +225,9 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "https://gitlab.com/owner/group/repo",
 			}),
-			allowed: true,
+			operation: v1.Create,
+			allowed:   true,
+			wantSAR:   1,
 		},
 		{
 			name: "allow Bitbucket repository URL with subgroups",
@@ -204,7 +236,9 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "https://bitbucket.org/workspace/project/repo",
 			}),
-			allowed: true,
+			operation: v1.Create,
+			allowed:   true,
+			wantSAR:   1,
 		},
 		{
 			name: "allow GitHub URL with correct format",
@@ -214,7 +248,9 @@ func TestReconcilerAdmit(t *testing.T) {
 				URL:              "https://ghe.company.com/owner/repo",
 				GitProviderType:  "github",
 			}),
-			allowed: true,
+			operation: v1.Create,
+			allowed:   true,
+			wantSAR:   1,
 		},
 		{
 			name: "reject repository URL with trailing slash",
@@ -223,8 +259,10 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "https://pac.test/already/installed/",
 			}),
-			allowed: false,
-			result:  "repository already exists with URL: https://pac.test/already/installed/",
+			operation: v1.Create,
+			allowed:   false,
+			result:    "repository already exists with URL: https://pac.test/already/installed/",
+			wantSAR:   1,
 		},
 		{
 			name: "reject repository URL with multiple trailing slashes",
@@ -233,8 +271,10 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "https://pac.test/already/installed//////",
 			}),
-			allowed: false,
-			result:  "repository already exists with URL: https://pac.test/already/installed//////",
+			operation: v1.Create,
+			allowed:   false,
+			result:    "repository already exists with URL: https://pac.test/already/installed//////",
+			wantSAR:   1,
 		},
 		{
 			name: "reject user without PipelineRun create permission",
@@ -243,6 +283,7 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "ns",
 				URL:              "https://github.com/owner/new-repo",
 			}),
+			operation: v1.Create,
 			sars: []*authorizationv1.SubjectAccessReview{
 				{
 					Spec: authorizationv1.SubjectAccessReviewSpec{
@@ -259,6 +300,7 @@ func TestReconcilerAdmit(t *testing.T) {
 			},
 			allowed: false,
 			result:  "user unauthorized-user does not have permission to create PipelineRuns in namespace ns",
+			wantSAR: 1,
 		},
 		{
 			name: "allow user with PipelineRun create permission",
@@ -267,6 +309,7 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "https://github.com/owner/new-repo",
 			}),
+			operation: v1.Create,
 			sars: []*authorizationv1.SubjectAccessReview{
 				{
 					Spec: authorizationv1.SubjectAccessReviewSpec{
@@ -282,6 +325,134 @@ func TestReconcilerAdmit(t *testing.T) {
 				},
 			},
 			allowed: true,
+			wantSAR: 1,
+		},
+		{
+			name: "allow metadata update without PipelineRun create permission",
+			repo: testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+				Name:             "test-run",
+				InstallNamespace: "ns",
+				URL:              "https://github.com/owner/new-repo",
+			}),
+			oldRepo: func() *v1alpha1.Repository {
+				repository := testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+					Name:             "test-run",
+					InstallNamespace: "ns",
+					URL:              "https://github.com/owner/new-repo",
+				})
+				repository.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "owner"}}
+				repository.Finalizers = []string{"foregroundDeletion"}
+				return repository
+			}(),
+			operation: v1.Update,
+			username:  "system:serviceaccount:kube-system:generic-garbage-collector",
+			allowed:   true,
+		},
+		{
+			name: "reject repository spec update without PipelineRun create permission",
+			repo: testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+				Name:             "test-run",
+				InstallNamespace: "ns",
+				URL:              "https://github.com/owner/changed-repo",
+			}),
+			oldRepo: testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+				Name:             "test-run",
+				InstallNamespace: "ns",
+				URL:              "https://github.com/owner/new-repo",
+			}),
+			operation: v1.Update,
+			sars: []*authorizationv1.SubjectAccessReview{
+				{
+					Spec: authorizationv1.SubjectAccessReviewSpec{
+						User: "unauthorized-updater",
+						ResourceAttributes: &authorizationv1.ResourceAttributes{
+							Namespace: "ns",
+							Verb:      "create",
+							Group:     pipeline.PipelineRunResource.Group,
+							Resource:  pipeline.PipelineRunResource.Resource,
+						},
+					},
+					Status: authorizationv1.SubjectAccessReviewStatus{Allowed: false},
+				},
+			},
+			allowed: false,
+			result:  "user unauthorized-updater does not have permission to create PipelineRuns in namespace ns",
+			wantSAR: 1,
+		},
+		{
+			name: "allow repository spec update with PipelineRun create permission",
+			repo: testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+				Name:             "test-run",
+				InstallNamespace: "ns",
+				URL:              "https://github.com/owner/changed-repo",
+			}),
+			oldRepo: testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+				Name:             "test-run",
+				InstallNamespace: "ns",
+				URL:              "https://github.com/owner/new-repo",
+			}),
+			operation: v1.Update,
+			sars: []*authorizationv1.SubjectAccessReview{
+				{
+					Spec: authorizationv1.SubjectAccessReviewSpec{
+						User: "authorized-updater",
+						ResourceAttributes: &authorizationv1.ResourceAttributes{
+							Namespace: "ns",
+							Verb:      "create",
+							Group:     pipeline.PipelineRunResource.Group,
+							Resource:  pipeline.PipelineRunResource.Resource,
+						},
+					},
+					Status: authorizationv1.SubjectAccessReviewStatus{Allowed: true},
+				},
+			},
+			allowed: true,
+			wantSAR: 1,
+		},
+		{
+			name: "reject repository update with missing old object",
+			repo: testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+				Name:             "test-run",
+				InstallNamespace: "ns",
+				URL:              "https://github.com/owner/new-repo",
+			}),
+			operation: v1.Update,
+			allowed:   false,
+			result:    "validation failed: old repository is missing",
+		},
+		{
+			name: "reject global repository update with missing old object",
+			repo: testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+				Name:             "test-run",
+				InstallNamespace: globalNamespace,
+				URL:              "",
+			}),
+			operation: v1.Update,
+			allowed:   false,
+			result:    "validation failed: old repository is missing",
+		},
+		{
+			name: "reject repository update with malformed old object",
+			repo: testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+				Name:             "test-run",
+				InstallNamespace: "ns",
+				URL:              "https://github.com/owner/new-repo",
+			}),
+			oldObjectRaw:   []byte("{"),
+			operation:      v1.Update,
+			allowed:        false,
+			resultContains: "validation failed: failed to decode old repository",
+		},
+		{
+			name: "reject unsupported admission operation",
+			repo: testnewrepo.NewRepo(testnewrepo.RepoTestcreationOpts{
+				Name:             "test-run",
+				InstallNamespace: "ns",
+				URL:              "https://github.com/owner/new-repo",
+			}),
+			operation: v1.Delete,
+			allowed:   false,
+			result:    "validation failed: unsupported admission operation DELETE",
 		},
 		{
 			name: "reject zero concurrency limit",
@@ -290,12 +461,14 @@ func TestReconcilerAdmit(t *testing.T) {
 				InstallNamespace: "namespace",
 				URL:              "https://github.com/owner/new-repo",
 			}),
+			operation: v1.Create,
 			setup: func(repo *v1alpha1.Repository) {
 				zero := 0
 				repo.Spec.ConcurrencyLimit = &zero
 			},
 			allowed: false,
 			result:  "concurrency limit must be greater than 0",
+			wantSAR: 1,
 		},
 	}
 	for _, tt := range tests {
@@ -324,7 +497,9 @@ func TestReconcilerAdmit(t *testing.T) {
 			}
 
 			username := "test-user"
-			if len(tt.sars) > 0 {
+			if tt.username != "" {
+				username = tt.username
+			} else if len(tt.sars) > 0 {
 				username = tt.sars[0].Spec.User
 			}
 			if tt.setup != nil {
@@ -333,17 +508,37 @@ func TestReconcilerAdmit(t *testing.T) {
 
 			userRepo, err := json.Marshal(tt.repo)
 			assert.NilError(t, err)
+			var oldRepo []byte
+			if tt.oldObjectRaw != nil {
+				oldRepo = tt.oldObjectRaw
+			} else if tt.oldRepo != nil {
+				oldRepo, err = json.Marshal(tt.oldRepo)
+				assert.NilError(t, err)
+			}
 			req := &v1.AdmissionRequest{
 				Namespace: tt.repo.GetNamespace(),
+				Operation: tt.operation,
 				UserInfo:  authenticationv1.UserInfo{Username: username},
 				Object:    runtime.RawExtension{Raw: userRepo},
+				OldObject: runtime.RawExtension{Raw: oldRepo},
 			}
 			res := r.Admit(ctx, req)
 
 			assert.Equal(t, res.Allowed, tt.allowed)
 			if !res.Allowed {
-				assert.Equal(t, res.Result.Message, tt.result)
+				if tt.result != "" {
+					assert.Equal(t, res.Result.Message, tt.result)
+				} else if tt.resultContains != "" {
+					assert.Assert(t, strings.Contains(res.Result.Message, tt.resultContains), res.Result.Message)
+				}
 			}
+			gotSAR := 0
+			for _, action := range stdata.Kube.Actions() {
+				if action.Matches("create", "subjectaccessreviews") {
+					gotSAR++
+				}
+			}
+			assert.Equal(t, tt.wantSAR, gotSAR)
 		})
 	}
 }
