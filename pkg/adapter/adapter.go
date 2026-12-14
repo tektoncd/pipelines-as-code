@@ -121,7 +121,7 @@ func (l *listener) Start(ctx context.Context) error {
 		if err != nil {
 			// Do not fall back to a default TLS policy: that would silently drop
 			// any other administrator restrictions. Refuse to start instead.
-			return fmt.Errorf("invalid TLS configuration, refusing to start listener: %w", err)
+			return fmt.Errorf("invalid TLS configuration, failed to start listener: %w", err)
 		}
 		l.logger.Infof("TLS Configuration: MinVersion=%s, CipherSuites=[%s], CurvePreferences=[%s]",
 			tlsconfig.GetTLSVersionName(serverTLSConfig.MinVersion),
