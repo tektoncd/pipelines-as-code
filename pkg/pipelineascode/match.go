@@ -199,7 +199,10 @@ func (p *PacRun) getPipelineRunsFromRepo(ctx context.Context, repo *v1alpha1.Rep
 		msg := ""
 		reason := "RepositoryPipelineRunNotFound"
 		logLevel := zap.InfoLevel
+		// Only errors go to the events stream: a missing .tekton directory stays log-only.
+		var eventRepo *v1alpha1.Repository
 		if err != nil {
+			eventRepo = repo
 			reason = "RepositoryInvalidPipelineRunTemplate"
 			logLevel = zap.ErrorLevel
 			if strings.Contains(err.Error(), "error unmarshalling yaml file") {
@@ -209,7 +212,7 @@ func (p *PacRun) getPipelineRunsFromRepo(ctx context.Context, repo *v1alpha1.Rep
 		} else {
 			msg = fmt.Sprintf("cannot locate templates in %s/ directory for this repository in %s", tektonDir, p.event.HeadBranch)
 		}
-		p.eventEmitter.EmitMessage(nil, logLevel, reason, msg)
+		p.eventEmitter.EmitMessage(eventRepo, logLevel, reason, msg)
 		return nil, nil, nil
 	}
 

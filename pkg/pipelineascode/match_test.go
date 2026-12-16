@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -371,14 +372,15 @@ func (p *getTektonDirErrorProvider) GetTektonDir(context.Context, *info.Event, s
 
 func TestGetPipelineRunsFromRepoTektonDirBranches(t *testing.T) {
 	tests := []struct {
-		name          string
-		event         *info.Event
-		provider      provider.Interface
-		wantErr       string
-		wantLogSubstr string
-		wantMatched   []string
-		wantFollowUps []string
-		disabled      bool
+		name            string
+		event           *info.Event
+		provider        provider.Interface
+		wantErr         string
+		wantLogSubstr   string
+		wantEventReason string
+		wantMatched     []string
+		wantFollowUps   []string
+		disabled        bool
 	}{
 		{
 			name: "pull request yaml error without parseable filename returns error",
@@ -390,13 +392,14 @@ func TestGetPipelineRunsFromRepoTektonDirBranches(t *testing.T) {
 			wantErr:  "error unmarshalling yaml file",
 		},
 		{
-			name: "push yaml error is logged and treated as no match",
+			name: "push yaml error is logged, emitted as event and treated as no match",
 			event: &info.Event{
 				EventType:     triggertype.Push.String(),
 				TriggerTarget: triggertype.Push,
 			},
-			provider:      &getTektonDirErrorProvider{err: fmt.Errorf("error unmarshalling yaml file pr.yaml: yaml: bad")},
-			wantLogSubstr: "PipelineRun YAML validation err: error unmarshalling yaml file pr.yaml: yaml: bad",
+			provider:        &getTektonDirErrorProvider{err: fmt.Errorf("error unmarshalling yaml file pr.yaml: yaml: bad")},
+			wantLogSubstr:   "PipelineRun YAML validation err: error unmarshalling yaml file pr.yaml: yaml: bad",
+			wantEventReason: "RepositoryInvalidPipelineRunTemplate",
 		},
 		{
 			name: "ok to test empty tekton dir reports status error and returns no match",
@@ -646,6 +649,15 @@ spec:
 			assert.DeepEqual(t, append([]string{}, tt.wantFollowUps...), followUpNames)
 			if tt.wantLogSubstr != "" {
 				assert.Assert(t, logCatcher.FilterMessageSnippet(tt.wantLogSubstr).Len() > 0, logCatcher.All())
+			}
+			if tt.wantEventReason != "" {
+				kubeEvents, err := stdata.Kube.CoreV1().Events(repo.Namespace).List(ctx, metav1.ListOptions{})
+				assert.NilError(t, err)
+				reasons := []string{}
+				for _, ev := range kubeEvents.Items {
+					reasons = append(reasons, ev.Reason)
+				}
+				assert.Assert(t, slices.Contains(reasons, tt.wantEventReason), "expected kubernetes event with reason %q, got reasons %v", tt.wantEventReason, reasons)
 			}
 		})
 	}
