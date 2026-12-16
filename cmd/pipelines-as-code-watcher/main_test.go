@@ -62,7 +62,9 @@ func TestProbeMuxQueueDebugRoute(t *testing.T) {
 			}
 
 			rec := httptest.NewRecorder()
-			newProbeMux().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/queue", nil))
+			newProbeMux().ServeHTTP(rec, httptest.NewRequestWithContext(
+				t.Context(), http.MethodGet, "/debug/queue", nil,
+			))
 
 			assert.Equal(t, rec.Code, tt.wantCode)
 		})
