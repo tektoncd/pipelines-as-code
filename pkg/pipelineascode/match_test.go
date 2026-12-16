@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -369,6 +370,144 @@ func (p *getTektonDirErrorProvider) GetTektonDir(context.Context, *info.Event, s
 	return "", p.err
 }
 
+// tektonDirStubProvider returns a fixed .tekton directory and counts the fetches.
+type tektonDirStubProvider struct {
+	testprovider.TestProviderImp
+	templates string
+	err       error
+	calls     int
+}
+
+func (p *tektonDirStubProvider) GetTektonDir(context.Context, *info.Event, string, string) (string, error) {
+	p.calls++
+	return p.templates, p.err
+}
+
+const (
+	standaloneTaskYAML = `apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: standalone
+spec:
+  steps:
+    - name: hello
+      image: alpine
+      script: echo hi
+`
+	standalonePipelineYAML = `apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: standalone
+spec:
+  tasks:
+    - name: hello
+      taskSpec:
+        steps:
+          - name: hello
+            image: alpine
+            script: echo hi
+`
+	pipelineRunYAML = `apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: pr
+spec:
+  pipelineSpec:
+    tasks:
+      - name: hello
+        taskSpec:
+          steps:
+            - name: hello
+              image: alpine
+              script: echo hi
+`
+)
+
+func TestHasPipelineRunTemplates(t *testing.T) {
+	tests := []struct {
+		name      string
+		templates string
+		err       error
+		want      bool
+	}{
+		{
+			name:      "no tekton dir has nothing to run",
+			templates: "",
+			want:      false,
+		},
+		{
+			name:      "only a standalone task has nothing to run",
+			templates: standaloneTaskYAML,
+			want:      false,
+		},
+		{
+			name:      "only a standalone pipeline has nothing to run",
+			templates: standalonePipelineYAML,
+			want:      false,
+		},
+		{
+			name:      "a task next to a pipelinerun can run",
+			templates: standaloneTaskYAML + "---\n" + pipelineRunYAML,
+			want:      true,
+		},
+		{
+			name:      "a pipelinerun can run",
+			templates: pipelineRunYAML,
+			want:      true,
+		},
+		{
+			name:      "an undecodable document keeps the usual checks",
+			templates: "apiVersion: tekton.dev/v1\nkind: PipelineRun\nspec: [\n",
+			want:      true,
+		},
+		{
+			name: "a fetch error keeps the usual checks",
+			err:  errors.New("failed to list .tekton dir"),
+			want: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := &tektonDirStubProvider{templates: tt.templates, err: tt.err}
+			p := &PacRun{event: &info.Event{}, vcx: stub, logger: zap.NewNop().Sugar()}
+			assert.Equal(t, tt.want, p.hasPipelineRunTemplates(context.Background(), &v1alpha1.Repository{}))
+		})
+	}
+}
+
+func TestFetchTektonDirOncePerEvent(t *testing.T) {
+	tests := []struct {
+		name      string
+		templates string
+		err       error
+	}{
+		{
+			name:      "templates are fetched once",
+			templates: pipelineRunYAML,
+		},
+		{
+			name: "empty result is fetched once",
+		},
+		{
+			name: "error is fetched once",
+			err:  errors.New("failed to list .tekton dir"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := &tektonDirStubProvider{templates: tt.templates, err: tt.err}
+			p := &PacRun{event: &info.Event{}, vcx: stub, logger: zap.NewNop().Sugar()}
+			repo := &v1alpha1.Repository{}
+			// the access check and the matching both ask for the directory
+			p.hasPipelineRunTemplates(context.Background(), repo)
+			got, err := p.fetchTektonDir(context.Background(), repo)
+			assert.Equal(t, tt.templates, got)
+			assert.Equal(t, tt.err, err)
+			assert.Equal(t, 1, stub.calls)
+		})
+	}
+}
+
 func TestGetPipelineRunsFromRepoTektonDirBranches(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -399,14 +538,14 @@ func TestGetPipelineRunsFromRepoTektonDirBranches(t *testing.T) {
 			wantLogSubstr: "PipelineRun YAML validation err: error unmarshalling yaml file pr.yaml: yaml: bad",
 		},
 		{
-			name: "ok to test empty tekton dir reports status error and returns no match",
+			name: "ok to test empty tekton dir creates no status and returns no match",
 			event: &info.Event{
 				EventType:     opscomments.OkToTestCommentEventType.String(),
 				TriggerTarget: triggertype.PullRequest,
 				URL:           "https://example.com/owner/repo",
 			},
 			provider:      &testprovider.TestProviderImp{CreateStatusErorring: true},
-			wantLogSubstr: "failed to run create status",
+			wantLogSubstr: "cannot locate templates in .tekton/ directory",
 		},
 		{
 			name: "incoming event with unknown target pipelinerun returns no match",
@@ -1383,6 +1522,7 @@ func TestVerifyRepoAndUser(t *testing.T) {
 		wantRepoNil   bool
 		wantErr       bool
 		wantErrMsg    string
+		setup         func(t *testing.T, mux *http.ServeMux)
 	}{
 		{
 			name: "no repository match",
@@ -1521,6 +1661,64 @@ func TestVerifyRepoAndUser(t *testing.T) {
 			wantErr:       false,
 		},
 		{
+			name: "no tekton dir skips pending approval for outsider",
+			runevent: info.Event{
+				Organization:   "owner",
+				Repository:     "repo",
+				URL:            "https://example.com/owner/repo",
+				SHA:            "123abc",
+				EventType:      triggertype.PullRequest.String(),
+				TriggerTarget:  triggertype.PullRequest,
+				Sender:         "outsider",
+				InstallationID: 1,
+				Request:        request,
+			},
+			repositories: []*v1alpha1.Repository{{
+				ObjectMeta: metav1.ObjectMeta{Name: "repo", Namespace: "ns"},
+				Spec:       v1alpha1.RepositorySpec{URL: "https://example.com/owner/repo"},
+			}},
+			webhookSecret: "secret",
+			setup: func(t *testing.T, mux *http.ServeMux) {
+				t.Helper()
+				// root tree without a .tekton directory
+				mux.HandleFunc("/repos/owner/repo/git/trees/123abc", func(rw http.ResponseWriter, _ *http.Request) {
+					fmt.Fprint(rw, `{"sha":"123abc","tree":[{"path":"README.md","type":"blob","sha":"def456"}]}`)
+				})
+			},
+			wantRepoNil: false,
+			wantErr:     false,
+		},
+		{
+			name: "cancel without tekton dir still requires authorization",
+			runevent: info.Event{
+				Organization:       "owner",
+				Repository:         "repo",
+				URL:                "https://example.com/owner/repo",
+				SHA:                "123abc",
+				EventType:          triggertype.PullRequest.String(),
+				TriggerTarget:      triggertype.PullRequest,
+				Sender:             "outsider",
+				InstallationID:     1,
+				CancelPipelineRuns: true,
+				Request:            request,
+			},
+			repositories: []*v1alpha1.Repository{{
+				ObjectMeta: metav1.ObjectMeta{Name: "repo", Namespace: "ns"},
+				Spec:       v1alpha1.RepositorySpec{URL: "https://example.com/owner/repo"},
+			}},
+			webhookSecret: "secret",
+			setup: func(t *testing.T, mux *http.ServeMux) {
+				t.Helper()
+				// root tree without a .tekton directory
+				mux.HandleFunc("/repos/owner/repo/git/trees/123abc", func(rw http.ResponseWriter, _ *http.Request) {
+					fmt.Fprint(rw, `{"sha":"123abc","tree":[{"path":"README.md","type":"blob","sha":"def456"}]}`)
+				})
+			},
+			wantRepoNil: true,
+			wantErr:     true,
+			wantErrMsg:  "failed to run create status, user is not allowed to run the CI",
+		},
+		{
 			name: "happy path with ok-to-test comment status reporting",
 			runevent: info.Event{
 				Organization:  "owner",
@@ -1595,6 +1793,9 @@ func TestVerifyRepoAndUser(t *testing.T) {
 					fmt.Fprint(rw, `{}`)
 				},
 			)
+			if tt.setup != nil {
+				tt.setup(t, mux)
+			}
 
 			vcx := &ghprovider.Provider{Token: new("token"), Logger: logger}
 			vcx.SetGithubClient(ghClient)
@@ -1620,7 +1821,7 @@ func TestVerifyRepoAndUser(t *testing.T) {
 
 			p := NewPacs(&ev, vcx, cs, pacInfo, k8int, logger, nil)
 			repo, err := p.verifyRepoAndUser(ctx)
-			assert.Assert(t, (err != nil) == tt.wantErr)
+			assert.Assert(t, (err != nil) == tt.wantErr, "unexpected error: %v", err)
 
 			if tt.wantErr {
 				assert.ErrorContains(t, err, tt.wantErrMsg)

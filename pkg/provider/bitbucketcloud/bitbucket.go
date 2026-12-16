@@ -2,7 +2,9 @@ package bitbucketcloud
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -353,6 +355,11 @@ func (v *Provider) getDir(event *info.Event, path string) ([]bitbucket.Repositor
 	}
 
 	repositoryFiles, err := v.Client().Repositories.Repository.ListFiles(repoFileOpts)
+	// a missing directory is not an error: it has no templates
+	var statusErr *bitbucket.UnexpectedResponseStatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

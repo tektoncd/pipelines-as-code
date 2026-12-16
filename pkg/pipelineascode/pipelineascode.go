@@ -65,6 +65,13 @@ type PacRun struct {
 	// console is scoped to this event once the custom params are resolved, so
 	// concurrent events never render their URLs with each other's parameters.
 	console consoleui.Interface
+	// tektonDirFetched is the .tekton directory fetched once for the event,
+	// reused by the access check and by the matching. Nil until fetched.
+	tektonDirFetched *tektonDirFetch
+	// noPipelineRuns is set when the .tekton directory holds no PipelineRun, so
+	// the event ends without matching: templating the raw files could still
+	// expand a placeholder into a PipelineRun that nobody approved.
+	noPipelineRuns bool
 }
 
 // consoleUI returns the event scoped console, falling back to the shared one

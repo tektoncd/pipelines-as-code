@@ -14,10 +14,6 @@ import (
 	"go.uber.org/zap"
 )
 
-const (
-	tektonDirMissingError = ".tekton/ directory doesn't exist in repository's root directory"
-)
-
 var regexpIgnoreErrors = regexp.MustCompile(`.*no kind.*is registered for version.*in scheme.*`)
 
 func (p *PacRun) checkAccessOrError(ctx context.Context, repo *v1alpha1.Repository, status providerstatus.StatusOpts, viamsg string) (bool, error) {
