@@ -417,3 +417,79 @@ func TestGenerateTemplate(t *testing.T) {
 		})
 	}
 }
+
+func TestRepositoryCreateSkipsWebhookWhenGitHubAppInstalled(t *testing.T) {
+	const (
+		pacNamespace    = "pipelines-as-code"
+		targetNamespace = "test-pipelines"
+	)
+	tests := []struct {
+		name string
+		url  string
+	}{
+		{
+			name: "GitHub Enterprise URL without github in the host",
+			url:  "https://ghe.example.com/pac/test-repo",
+		},
+		{
+			name: "github.com repository whose path contains a provider name",
+			url:  "https://github.com/org/gitlab-tools",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			ctx, _ := rtesting.SetupFakeContext(t)
+			stdata, _ := testclient.SeedTestData(t, ctx, testclient.Data{
+				Namespaces: []*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: pacNamespace}}},
+				ConfigMap: []*corev1.ConfigMap{{
+					ObjectMeta: metav1.ObjectMeta{Name: "pipelines-as-code-info", Namespace: pacNamespace},
+				}},
+				Secret: []*corev1.Secret{{
+					ObjectMeta: metav1.ObjectMeta{Name: info.DefaultPipelinesAscodeSecretName, Namespace: pacNamespace},
+				}},
+			})
+			run := &params.Run{
+				Clients: clients.Clients{
+					Kube:              stdata.Kube,
+					PipelineAsCode:    stdata.PipelineAsCode,
+					ClientInitialized: true,
+				},
+			}
+
+			// No prompt is stubbed: the GitHub App path must not ask which git provider to use.
+			as, teardown := prompt.InitAskStubber()
+			defer teardown()
+
+			io, _, _, _ := cli.IOTest()
+			cmd := repositoryCommand(run, io)
+			cmd.SetArgs([]string{"--url", tt.url, "--namespace", targetNamespace, "--pac-namespace", pacNamespace})
+			assert.NilError(t, cmd.Execute())
+			assert.Equal(t, 0, as.OneCount)
+		})
+	}
+}
+
+func TestIsOtherGitProviderURL(t *testing.T) {
+	tests := []struct {
+		name string
+		url  string
+		want bool
+	}{
+		{name: "Bitbucket Cloud host", url: "https://bitbucket.org/workspace/repo", want: true},
+		{name: "Bitbucket Cloud host with www", url: "https://www.bitbucket.org/workspace/repo", want: true},
+		{name: "GitLab host", url: "https://gitlab.com/group/repo", want: true},
+		{name: "Gitea host", url: "https://gitea.example.com/org/repo", want: true},
+		{name: "Forgejo host", url: "https://forgejo.example.com/pac/demo", want: true},
+		{name: "GitHub Enterprise host without github", url: "https://ghe.example.com/pac/test-repo", want: false},
+		{name: "github.com repository with provider name in path", url: "https://github.com/org/gitlab-tools", want: false},
+		{name: "github.com repository", url: "https://github.com/org/repo", want: false},
+		{name: "unparseable URL", url: "://bad", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isOtherGitProviderURL(tt.url))
+		})
+	}
+}

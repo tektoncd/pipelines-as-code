@@ -84,10 +84,10 @@ func repositoryCommand(run *params.Run, ioStreams *cli.IOStreams) *cobra.Command
 				return err
 			}
 
-			if pacInfo.IsGithubAppInstalled(ctx, run, installationNS) {
-				if strings.Contains(createOpts.Event.URL, "github") {
-					return createOpts.generateTemplate(nil)
-				}
+			// With the GitHub App installed, events are delivered without a webhook, so only
+			// non-GitHub URLs still need one. GitHub Enterprise hosts may not contain "github".
+			if pacInfo.IsGithubAppInstalled(ctx, run, installationNS) && !isOtherGitProviderURL(createOpts.Event.URL) {
+				return createOpts.generateTemplate(nil)
 			}
 
 			if providerName, err = webhook.GetProviderName(createOpts.Event.URL); err != nil {
@@ -262,6 +262,28 @@ func getRepoURL(opts *RepoOptions) error {
 	}
 
 	return fmt.Errorf("no url has been provided")
+}
+
+// isOtherGitProviderURL returns true when the URL host clearly belongs to a git provider
+// other than GitHub, the ones that still need a webhook when the GitHub App is installed.
+// Only the host is checked so that a GitHub repository path containing a provider name
+// is not mistaken for another provider.
+func isOtherGitProviderURL(rawURL string) bool {
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := parsedURL.Hostname()
+	// Bitbucket Cloud repositories are served from bitbucket.org, which does not contain "bitbucket-cloud".
+	if host == "bitbucket.org" || strings.HasSuffix(host, ".bitbucket.org") {
+		return true
+	}
+	for _, provider := range []string{"gitlab", "bitbucket-cloud", "gitea", "forgejo"} {
+		if strings.Contains(host, provider) {
+			return true
+		}
+	}
+	return false
 }
 
 func cleanupGitURL(rawURL string) (string, error) {
