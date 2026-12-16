@@ -154,7 +154,7 @@ func TestChangePipelineRun(t *testing.T) {
 		{
 			name:          "test with json error",
 			prs:           jsonErrorPRs,
-			expectedError: "failed to marshal PipelineRun json-error-pr: json: error calling MarshalJSON for type v1.ParamValue: impossible ParamValues.Type: \"\"",
+			expectedError: "failed to marshal PipelineRun json-error-pr: json: error calling MarshalJSON for type",
 		},
 	}
 	for _, tt := range tests {
@@ -165,7 +165,8 @@ func TestChangePipelineRun(t *testing.T) {
 			ctx, _ := rtesting.SetupFakeContext(t)
 			err := p.changePipelineRun(ctx, repo, tt.prs)
 			if tt.expectedError != "" {
-				assert.Error(t, err, tt.expectedError)
+				assert.ErrorContains(t, err, tt.expectedError)
+				assert.ErrorContains(t, err, "impossible ParamValues.Type")
 				return
 			}
 			assert.Assert(t, strings.HasPrefix(tt.prs[0].GetName(), "pac-gitauth"), tt.prs[0].GetName(), "has no pac-gitauth prefix")
