@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-no_verify=
-test_mode=
-update_mode=
-list_mode=
+mode=
+
+has_mode() {
+  local mode_name="$1"
+  [[ ",${mode}," == *,${mode_name},* ]]
+}
 
 show_help() {
   cat <<EOF
@@ -34,7 +36,7 @@ EOF
 }
 
 run() {
-  if [[ -n $test_mode ]]; then
+  if has_mode test_mode; then
     echo "[TEST MODE] $*"
   else
     "$@"
@@ -43,10 +45,10 @@ run() {
 
 while getopts "hntuc" opt; do
   case $opt in
-  n) no_verify=yes ;;
-  t) test_mode=yes ;;
-  u) update_mode=yes ;;
-  c) list_mode=yes ;;
+  n) mode+=",no_verify" ;;
+  t) mode+=",test_mode" ;;
+  u) mode+=",update_mode" ;;
+  c) mode+=",list_mode" ;;
   h)
     echo "usage: $(basename "$(readlink -f "$0")")"
     show_help
@@ -71,7 +73,7 @@ if ! command -v gh &>/dev/null; then
   exit 1
 fi
 
-if [[ -n $list_mode ]]; then
+if has_mode list_mode; then
   gh pr list --repo "$UPSTREAM_REPO" --json number,title,author,headRefName,state |
     jq -r '
       .[]
@@ -116,7 +118,7 @@ trap resetgitbranch EXIT
 
 # 🎯 Select PR number if not provided
 if [[ -z ${PR_NUMBER} ]]; then
-  if [[ -n $update_mode ]]; then
+  if has_mode update_mode; then
     PR_SELECTION=$(gh pr list --repo "$UPSTREAM_REPO" --json number,title,author,headRefName |
       jq -r '
             .[] 
@@ -189,7 +191,7 @@ else
 fi
 
 # 🚨 Force push in case the branch already exists from a previous test run
-if [[ -n ${no_verify} ]]; then
+if has_mode no_verify; then
   echo "⚠️  Skipping pre-push verification due to --no-verify flag."
 else
   if ! command -v "pre-commit" >/dev/null 2>&1; then
@@ -197,7 +199,7 @@ else
     exit 1
   fi
   echo "🚜 Running pre-commit checks before pushing..."
-  if [[ -n $test_mode ]]; then
+  if has_mode test_mode; then
     echo "[TEST MODE] pre-commit run --all-files --show-diff-on-failure"
   else
     pre-commit run --all-files --show-diff-on-failure || {
@@ -225,7 +227,7 @@ DO_NOT_MERGE_LABEL="do-not-merge" # You might need to create this label in your 
 
 echo "🆕 Creating a new mirrored pull request on ${UPSTREAM_REPO}..."
 
-if [[ -n $test_mode ]]; then
+if has_mode test_mode; then
   echo "[TEST MODE] gh pr create --repo \"$UPSTREAM_REPO\" --title \"$MIRRORED_PR_TITLE\" --body \"$MIRRORED_PR_BODY\" --head \"${FORK_REMOTE}:${NEW_BRANCH_NAME}\" --label \"$DO_NOT_MERGE_LABEL\" --draft"
   CREATED_PR_URL="https://github.com/${UPSTREAM_REPO}/pull/FAKE"
 else
@@ -245,7 +247,7 @@ if [[ -z "$CREATED_PR_URL" ]]; then
   exit 1
 fi
 
-if [[ -n $test_mode ]]; then
+if has_mode test_mode; then
   echo "[TEST MODE] gh pr comment \"$PR_NUMBER\" --repo \"$UPSTREAM_REPO\" --body \"🚀 **Mirrored PR Created for E2E Testing**<br><br>A mirrored PR has been opened for end-to-end testing: [View PR](${CREATED_PR_URL})<br><br>⏳ Follow progress there for E2E results.<br>If you need to update the PR with new changes, please ask a maintainer to rerun \`hack/mirror-pr.sh\`.\""
 else
   gh pr comment "$PR_NUMBER" --repo "$UPSTREAM_REPO" --body \

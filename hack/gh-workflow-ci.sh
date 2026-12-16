@@ -28,8 +28,9 @@ create_pac_github_app_secret() {
   i=0
   while true; do
     [[ ${i} == 120 ]] && exit 1
-    ep=$(kubectl get ep -n pipelines-as-code pipelines-as-code-controller -o jsonpath='{.subsets[*].addresses[*].ip}')
-    [[ -n ${ep} ]] && break
+    if [[ -n "$(kubectl get ep -n pipelines-as-code pipelines-as-code-controller -o jsonpath='{.subsets[*].addresses[*].ip}')" ]]; then
+      break
+    fi
     sleep 2
     echo -n "."
     i=$((i + 1))
