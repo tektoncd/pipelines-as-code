@@ -93,6 +93,9 @@ type checkRunsCache struct {
 	loading   bool
 	done      chan struct{}
 	populated bool
+	// strays are pending approval check runs left open once another one
+	// was taken over, to be closed after the takeover.
+	strays []*github.CheckRun
 }
 
 func New() *Provider {
