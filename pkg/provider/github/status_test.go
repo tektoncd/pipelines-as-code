@@ -32,6 +32,7 @@ import (
 	"github.com/openshift-pipelines/pipelines-as-code/pkg/test/logger"
 	tektontest "github.com/openshift-pipelines/pipelines-as-code/pkg/test/tekton"
 	tektonv1 "github.com/tektoncd/pipeline/pkg/apis/pipeline/v1"
+	"go.uber.org/zap/zapcore"
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1750,6 +1751,116 @@ func TestCanIUseCheckrunIDAllowsOnlyFirstID(t *testing.T) {
 				got := v.canIUseCheckrunID(&id)
 				assert.Equal(t, tt.want[i], got)
 			}
+		})
+	}
+}
+
+func TestGetOrUpdateCheckRunStatusClosesStrayPendingApproval(t *testing.T) {
+	pendingRun := func(id int64, name, status string) string {
+		return fmt.Sprintf(`{"id": %d, "name": %q, "status": %q, "output": {"title": "Pending approval", "summary": "My CI is waiting for approval"}}`,
+			id, name, status)
+	}
+	tests := []struct {
+		name         string
+		checkRuns    []string
+		strayStatus  int
+		wantClosed   []int64
+		wantWarnings int
+	}{
+		{
+			name: "second pending approval check run is closed after takeover",
+			checkRuns: []string{
+				pendingRun(1001, "ci / pr1", "queued"),
+				pendingRun(1002, "ci / pr2", "queued"),
+			},
+			wantClosed: []int64{1002},
+		},
+		{
+			name:      "single pending approval check run leaves nothing else touched",
+			checkRuns: []string{pendingRun(1001, "ci / pr1", "queued")},
+		},
+		{
+			name: "completed pending approval check run is left alone",
+			checkRuns: []string{
+				pendingRun(1001, "ci / pr1", "queued"),
+				pendingRun(1002, "ci / pr2", "completed"),
+			},
+		},
+		{
+			name: "failure to close the stray is only logged",
+			checkRuns: []string{
+				pendingRun(1001, "ci / pr1", "queued"),
+				pendingRun(1002, "ci / pr2", "queued"),
+			},
+			strayStatus:  http.StatusInternalServerError,
+			wantClosed:   []int64{1002},
+			wantWarnings: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _ := rtesting.SetupFakeContext(t)
+			fakeclient, mux, _, teardown := ghtesthelper.SetupGH()
+			defer teardown()
+
+			event := &info.Event{Organization: "check", Repository: "info", SHA: "strayPendingSHA"}
+			mux.HandleFunc(fmt.Sprintf("/repos/%v/%v/commits/%v/check-runs", event.Organization, event.Repository, event.SHA),
+				func(w http.ResponseWriter, _ *http.Request) {
+					fmt.Fprintf(w, `{"total_count": %d, "check_runs": [%s]}`, len(tt.checkRuns), strings.Join(tt.checkRuns, ","))
+				})
+
+			var mu sync.Mutex
+			updates := map[int64]github.UpdateCheckRunOptions{}
+			for _, id := range []int64{1001, 1002} {
+				mux.HandleFunc(fmt.Sprintf("/repos/%v/%v/check-runs/%d", event.Organization, event.Repository, id),
+					func(w http.ResponseWriter, r *http.Request) {
+						var opts github.UpdateCheckRunOptions
+						if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
+							t.Errorf("cannot decode update of check run %d: %v", id, err)
+						}
+						mu.Lock()
+						updates[id] = opts
+						mu.Unlock()
+						if id != 1001 && tt.strayStatus != 0 {
+							w.WriteHeader(tt.strayStatus)
+							fmt.Fprint(w, `{"message": "boom"}`)
+							return
+						}
+						fmt.Fprintf(w, `{"id": %d}`, id)
+					})
+			}
+
+			l, observer := logger.GetLogger()
+			cnx := New()
+			cnx.SetGithubClient(fakeclient)
+			cnx.SetLogger(l)
+			cnx.Run = params.New()
+			cnx.SetPacInfo(&info.PacOpts{
+				Settings: settings.Settings{ApplicationName: settings.PACApplicationNameDefaultValue},
+			})
+
+			err := cnx.getOrUpdateCheckRunStatus(ctx, event, providerstatus.StatusOpts{
+				PipelineRunName: "pr1",
+				Status:          "in_progress",
+				Title:           "Running",
+				Summary:         "running",
+			})
+			assert.NilError(t, err)
+
+			mu.Lock()
+			defer mu.Unlock()
+			_, tookOver := updates[1001]
+			assert.Assert(t, tookOver, "the first pending approval check run should be taken over")
+			assert.Equal(t, len(tt.wantClosed)+1, len(updates))
+			for _, id := range tt.wantClosed {
+				closed, ok := updates[id]
+				assert.Assert(t, ok, "check run %d should be closed", id)
+				assert.Equal(t, "completed", closed.GetStatus())
+				assert.Equal(t, "neutral", closed.GetConclusion())
+				assert.Equal(t, "Superseded", closed.GetOutput().GetTitle())
+				assert.Equal(t, "ci / pr2", closed.Name)
+			}
+			assert.Equal(t, tt.wantWarnings, observer.FilterLevelExact(zapcore.WarnLevel).Len())
 		})
 	}
 }

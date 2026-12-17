@@ -95,6 +95,9 @@ func (v *Provider) searchCheckRuns(runs []*github.CheckRun, status providerstatu
 	for _, checkrun := range runs {
 		if isPendingApprovalCheckrun(checkrun) || isFailedCheckrun(checkrun) {
 			if v.canIUseCheckrunID(checkrun.ID) {
+				if isPendingApprovalCheckrun(checkrun) {
+					v.setStrayPendingApprovalCheckRuns(runs, *checkrun.ID)
+				}
 				return checkrun.ID
 			}
 		}
@@ -193,6 +196,44 @@ func isFailedCheckrun(run *github.CheckRun) bool {
 		return true
 	}
 	return false
+}
+
+// setStrayPendingApprovalCheckRuns records the pending approval check runs
+// other than the one taken over, so they can be closed after the takeover.
+func (v *Provider) setStrayPendingApprovalCheckRuns(runs []*github.CheckRun, takenOverID int64) {
+	v.checkRunsCache.mu.Lock()
+	defer v.checkRunsCache.mu.Unlock()
+	for _, run := range runs {
+		if run.GetID() != takenOverID && run.GetStatus() != "completed" && isPendingApprovalCheckrun(run) {
+			v.checkRunsCache.strays = append(v.checkRunsCache.strays, run)
+		}
+	}
+}
+
+// closeStrayPendingApprovalCheckRuns closes the recorded stray pending approval
+// check runs as neutral. A failure is only logged, as the stray is cosmetic.
+func (v *Provider) closeStrayPendingApprovalCheckRuns(ctx context.Context, runevent *info.Event) {
+	v.checkRunsCache.mu.Lock()
+	strays := v.checkRunsCache.strays
+	v.checkRunsCache.strays = nil
+	v.checkRunsCache.mu.Unlock()
+
+	for _, run := range strays {
+		opts := github.UpdateCheckRunOptions{
+			Name:        run.GetName(),
+			Status:      new("completed"),
+			Conclusion:  new("neutral"),
+			CompletedAt: &github.Timestamp{Time: time.Now()},
+			Output: &github.CheckRunOutput{
+				Title:   new("Superseded"),
+				Summary: new(fmt.Sprintf("%s approval is handled by another check run.", v.pacInfo.ApplicationName)),
+			},
+		}
+		if err := v.updateCheckRun(ctx, runevent, run.GetID(), opts, false); err != nil {
+			v.Logger.Warnf("cannot close stray pending approval check-run %d for %s/%s: %v",
+				run.GetID(), runevent.Organization, runevent.Repository, err)
+		}
+	}
 }
 
 func (v *Provider) canIUseCheckrunID(checkrunid *int64) bool {
@@ -448,7 +489,11 @@ func (v *Provider) getOrUpdateCheckRunStatus(ctx context.Context, runevent *info
 	}
 	// The id read from the PipelineRun annotation may point at a check run
 	// another reconcile created a moment ago, which GitHub can still 404 on.
-	return v.updateCheckRun(ctx, runevent, *checkRunID, opts, found)
+	if err := v.updateCheckRun(ctx, runevent, *checkRunID, opts, found); err != nil {
+		return err
+	}
+	v.closeStrayPendingApprovalCheckRuns(ctx, runevent)
+	return nil
 }
 
 func isPipelineRunCancelledOrStopped(run *tektonv1.PipelineRun) bool {
