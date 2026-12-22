@@ -36,15 +36,31 @@ on:
       - "hack/**"
 
 jobs:
-  e2e-matrix:
-    # Run on schedule, unconditional workflow_dispatch,
-    # or pull_request_target if the actor has write/admin permissions.
-    # e2e-tests needs this job, so it is skipped whenever this one is.
+  authorize-e2e:
+    name: Authorize E2E
+    runs-on: ubuntu-latest
+    permissions: {}
     if: >
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request_target' && github.event.action != 'labeled') ||
       (github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'ok-to-test')
+    env:
+      TARGET_TEAM_SLUGS: "pipelines-as-code.maintainers,pipelines-as-code.collaborators"
+    steps:
+      - name: Allow trusted triggers
+        if: github.event_name != 'pull_request_target'
+        run: exit 0
+
+      - name: Check user permissions on PRs
+        if: github.event_name == 'pull_request_target'
+        uses: pipelines-as-code/ok-to-test@25881c6245695bd81a22df9f2ebdd9569b420581 # v1
+        with:
+          github-token: ${{ secrets.GH_TOKEN }}
+          team-slugs: ${{ env.TARGET_TEAM_SLUGS }}
+
+  e2e-matrix:
+    needs: [authorize-e2e]
     name: e2e matrix
     runs-on: ubuntu-latest
     permissions: {}
@@ -77,7 +93,7 @@ jobs:
           echo "Running providers: ${selected[*]}"
 
   e2e-tests:
-    needs: [e2e-matrix]
+    needs: [authorize-e2e, e2e-matrix]
     concurrency:
       group: ${{ github.workflow }}-${{ matrix.provider }}-${{ github.event.pull_request.number || github.ref_name }}
       cancel-in-progress: true
@@ -102,21 +118,12 @@ jobs:
       TARGET_TEAM_SLUGS: "pipelines-as-code.maintainers,pipelines-as-code.collaborators"
       TEST_EL_URL: https://paac.paac-127-0-0-1.nip.io
     steps:
-      # Safe: external contributor PRs do not run this workflow without
-      # an explicit maintainer ok-to-test approval (see the permission
-      # check step below).
+      # Approved PR head. This job starts only after authorize-e2e succeeds.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.target_ref || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           allow-unsafe-pr-checkout: true
-
-      - name: Check user permissions on PRs
-        if: github.event_name == 'pull_request_target'
-        uses: pipelines-as-code/ok-to-test@25881c6245695bd81a22df9f2ebdd9569b420581 # v1
-        with:
-          github-token: ${{ secrets.GH_TOKEN }}
-          team-slugs: ${{ env.TARGET_TEAM_SLUGS }}
 
       - name: Write E2E configuration file
         env:
