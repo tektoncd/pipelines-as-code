@@ -756,6 +756,45 @@ func TestParsePayLoad(t *testing.T) {
 			wantedUserType: "User",
 		},
 		{
+			name:          "good/rerequest check_suite on push keeps the repository url as head url",
+			eventType:     "check_suite",
+			githubClient:  true,
+			triggerTarget: "push",
+			payloadEventStruct: github.CheckSuiteEvent{
+				Action: new("rerequested"),
+				Repo:   sampleRepo,
+				Sender: rerunSender,
+				CheckSuite: &github.CheckSuite{
+					HeadBranch: new("main"),
+					HeadSHA:    new("headSHACheckSuite"),
+				},
+			},
+			shaRet:         "headSHACheckSuite",
+			wantedHeadURL:  "https://github.com/owner/repo",
+			wantedSender:   "maintainer",
+			wantedUserType: "User",
+		},
+		{
+			name:         "good/rerequest check_run on push keeps the repository url as head url",
+			eventType:    "check_run",
+			githubClient: true,
+			payloadEventStruct: github.CheckRunEvent{
+				Action: new("rerequested"),
+				Repo:   sampleRepo,
+				Sender: rerunSender,
+				CheckRun: &github.CheckRun{
+					CheckSuite: &github.CheckSuite{
+						HeadBranch: new("main"),
+						HeadSHA:    new("headSHACheckSuite"),
+					},
+				},
+			},
+			shaRet:         "headSHACheckSuite",
+			wantedHeadURL:  "https://github.com/owner/repo",
+			wantedSender:   "maintainer",
+			wantedUserType: "User",
+		},
+		{
 			name:         "good/rerequest on push",
 			eventType:    "check_run",
 			githubClient: true,

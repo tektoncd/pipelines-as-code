@@ -768,6 +768,15 @@ func (v *Provider) processEvent(ctx context.Context, event *info.Event, eventInt
 	return processedEvent, nil
 }
 
+// setPushRerequestHeadURL falls back to the repository URL for the head URL.
+// GitHub does not send a repository inside the check_suite of a check_run or
+// check_suite event, and a push always happens on the repository itself.
+func setPushRerequestHeadURL(runevent *info.Event) {
+	if runevent.HeadURL == "" {
+		runevent.HeadURL = runevent.URL
+	}
+}
+
 func (v *Provider) handleReRequestEvent(ctx context.Context, event *github.CheckRunEvent) (*info.Event, error) {
 	runevent := info.NewEvent()
 	if event.GetRepo() == nil {
@@ -824,6 +833,7 @@ func (v *Provider) handleReRequestEvent(ctx context.Context, event *github.Check
 		return nil, fmt.Errorf("cannot determine branch for check_run rerequest: head_branch is null and no associated PR found for SHA %s", runevent.SHA)
 	}
 	runevent.BaseBranch = runevent.HeadBranch
+	setPushRerequestHeadURL(runevent)
 	runevent.BaseURL = runevent.HeadURL
 	runevent.EventType = "push"
 	v.RepositoryIDs = []int64{event.GetRepo().GetID()}
@@ -863,6 +873,7 @@ func (v *Provider) handleCheckSuites(ctx context.Context, event *github.CheckSui
 			return nil, fmt.Errorf("cannot determine branch for check_suite rerequest: head_branch is null and no associated PR found for SHA %s", runevent.SHA)
 		}
 		runevent.BaseBranch = runevent.HeadBranch
+		setPushRerequestHeadURL(runevent)
 		runevent.BaseURL = runevent.HeadURL
 		runevent.EventType = "push"
 		runevent.TriggerTarget = "push"
