@@ -840,31 +840,60 @@ func (v *Provider) fetchChangedFiles(ctx context.Context, runevent *info.Event) 
 			opt.Page = resp.NextPage
 		}
 	case triggertype.Push:
-		rC, _, err := wrapAPI(v, "get_commit_files", func() (*github.RepositoryCommit, *github.Response, error) {
-			return v.Client().Repositories.GetCommit(ctx, runevent.Organization, runevent.Repository, runevent.SHA, &github.ListOptions{})
-		})
-		if err != nil {
-			return changedfiles.ChangedFiles{}, err
+		files, ok := v.pushedFiles(ctx, runevent)
+		if !ok {
+			rC, _, err := wrapAPI(v, "get_commit_files", func() (*github.RepositoryCommit, *github.Response, error) {
+				return v.Client().Repositories.GetCommit(ctx, runevent.Organization, runevent.Repository, runevent.SHA, &github.ListOptions{})
+			})
+			if err != nil {
+				return changedfiles.ChangedFiles{}, err
+			}
+			files = rC.Files
 		}
-		for i := range rC.Files {
-			changedFiles.All = append(changedFiles.All, *rC.Files[i].Filename)
-			if *rC.Files[i].Status == "added" {
-				changedFiles.Added = append(changedFiles.Added, *rC.Files[i].Filename)
+		for i := range files {
+			changedFiles.All = append(changedFiles.All, *files[i].Filename)
+			if *files[i].Status == "added" {
+				changedFiles.Added = append(changedFiles.Added, *files[i].Filename)
 			}
-			if *rC.Files[i].Status == "removed" {
-				changedFiles.Deleted = append(changedFiles.Deleted, *rC.Files[i].Filename)
+			if *files[i].Status == "removed" {
+				changedFiles.Deleted = append(changedFiles.Deleted, *files[i].Filename)
 			}
-			if *rC.Files[i].Status == "modified" {
-				changedFiles.Modified = append(changedFiles.Modified, *rC.Files[i].Filename)
+			if *files[i].Status == "modified" {
+				changedFiles.Modified = append(changedFiles.Modified, *files[i].Filename)
 			}
-			if *rC.Files[i].Status == "renamed" {
-				changedFiles.Renamed = append(changedFiles.Renamed, *rC.Files[i].Filename)
+			if *files[i].Status == "renamed" {
+				changedFiles.Renamed = append(changedFiles.Renamed, *files[i].Filename)
 			}
 		}
 	default:
 		// No action necessary
 	}
 	return changedFiles, nil
+}
+
+// pushedFiles returns the files changed by all the commits of a push webhook (before...SHA).
+// It returns false when there is nothing to compare or the comparison fails.
+func (v *Provider) pushedFiles(ctx context.Context, runevent *info.Event) ([]*github.CommitFile, bool) {
+	pushEvent, ok := runevent.Event.(*github.PushEvent)
+	if !ok {
+		return nil, false
+	}
+	before := pushEvent.GetBefore()
+	if before == "" || provider.IsZeroSHA(before) || before == runevent.SHA {
+		return nil, false
+	}
+	comparison, _, err := wrapAPI(v, "compare_commits", func() (*github.CommitsComparison, *github.Response, error) {
+		return v.Client().Repositories.CompareCommits(ctx, runevent.Organization, runevent.Repository, before, runevent.SHA, &github.ListOptions{})
+	})
+	if err != nil {
+		v.Logger.Warnf("cannot compare %s...%s, using only the files changed by %s: %v", before, runevent.SHA, runevent.SHA, err)
+		return nil, false
+	}
+	// A force push to an older commit compares as "behind", with no files.
+	if len(comparison.Files) == 0 {
+		return nil, false
+	}
+	return comparison.Files, true
 }
 
 // getObject Get an object from a repository.
