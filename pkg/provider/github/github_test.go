@@ -1635,6 +1635,9 @@ func TestGetFiles(t *testing.T) {
 		event                  *info.Event
 		commitFiles            []*github.CommitFile
 		commit                 *github.RepositoryCommit
+		comparison             *github.CommitsComparison
+		compareStatus          int
+		wantFiles              []string
 		wantAddedFilesCount    int
 		wantDeletedFilesCount  int
 		wantModifiedFilesCount int
@@ -1701,6 +1704,111 @@ func TestGetFiles(t *testing.T) {
 			wantRenamedFilesCount:  1,
 			wantAPIRequestCount:    1,
 		},
+		{
+			name: "push with several commits compares before with head",
+			event: &info.Event{
+				TriggerTarget: "push",
+				Organization:  "pushrequestowner",
+				Repository:    "pushrequestrepository",
+				SHA:           "shacommitinfo",
+				Event: &github.PushEvent{
+					Before:     ptr.String("beforesha"),
+					HeadCommit: &github.HeadCommit{ID: ptr.String("shacommitinfo")},
+				},
+			},
+			comparison: &github.CommitsComparison{
+				Files: []*github.CommitFile{
+					{
+						Filename: ptr.String("first-commit/modified.yaml"),
+						Status:   ptr.String("modified"),
+					}, {
+						Filename: ptr.String("last-commit/added.doc"),
+						Status:   ptr.String("added"),
+					},
+				},
+			},
+			wantFiles:              []string{"first-commit/modified.yaml", "last-commit/added.doc"},
+			wantAddedFilesCount:    1,
+			wantModifiedFilesCount: 1,
+			wantAPIRequestCount:    1,
+		},
+		{
+			name: "push creating a branch uses the head commit",
+			event: &info.Event{
+				TriggerTarget: "push",
+				Organization:  "pushrequestowner",
+				Repository:    "pushrequestrepository",
+				SHA:           "shacommitinfo",
+				Event: &github.PushEvent{
+					Before:     ptr.String("0000000000000000000000000000000000000000"),
+					HeadCommit: &github.HeadCommit{ID: ptr.String("shacommitinfo")},
+				},
+			},
+			commit: &github.RepositoryCommit{
+				Files: []*github.CommitFile{
+					{
+						Filename: ptr.String("added.doc"),
+						Status:   ptr.String("added"),
+					},
+				},
+			},
+			wantFiles:           []string{"added.doc"},
+			wantAddedFilesCount: 1,
+			wantAPIRequestCount: 1,
+		},
+		{
+			name: "force push to an older commit uses the head commit",
+			event: &info.Event{
+				TriggerTarget: "push",
+				Organization:  "pushrequestowner",
+				Repository:    "pushrequestrepository",
+				SHA:           "shacommitinfo",
+				Event: &github.PushEvent{
+					Before:     ptr.String("newersha"),
+					HeadCommit: &github.HeadCommit{ID: ptr.String("shacommitinfo")},
+				},
+			},
+			comparison: &github.CommitsComparison{
+				Status: ptr.String("behind"),
+				Files:  []*github.CommitFile{},
+			},
+			commit: &github.RepositoryCommit{
+				Files: []*github.CommitFile{
+					{
+						Filename: ptr.String("modified.yaml"),
+						Status:   ptr.String("modified"),
+					},
+				},
+			},
+			wantFiles:              []string{"modified.yaml"},
+			wantModifiedFilesCount: 1,
+			wantAPIRequestCount:    2,
+		},
+		{
+			name: "push falls back to the head commit when the comparison fails",
+			event: &info.Event{
+				TriggerTarget: "push",
+				Organization:  "pushrequestowner",
+				Repository:    "pushrequestrepository",
+				SHA:           "shacommitinfo",
+				Event: &github.PushEvent{
+					Before:     ptr.String("beforesha"),
+					HeadCommit: &github.HeadCommit{ID: ptr.String("shacommitinfo")},
+				},
+			},
+			compareStatus: http.StatusNotFound,
+			commit: &github.RepositoryCommit{
+				Files: []*github.CommitFile{
+					{
+						Filename: ptr.String("modified.yaml"),
+						Status:   ptr.String("modified"),
+					},
+				},
+			},
+			wantFiles:              []string{"modified.yaml"},
+			wantModifiedFilesCount: 1,
+			wantAPIRequestCount:    2,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1723,13 +1831,24 @@ func TestGetFiles(t *testing.T) {
 					}
 				})
 			}
-			if tt.event.TriggerTarget == "push" {
+			if tt.event.TriggerTarget == "push" && tt.commit != nil {
 				mux.HandleFunc(fmt.Sprintf("/repos/%s/%s/commits/%s",
 					tt.event.Organization, tt.event.Repository, tt.event.SHA), func(rw http.ResponseWriter, _ *http.Request) {
 					c := &github.RepositoryCommit{
 						Files: tt.commit.Files,
 					}
 					b, _ := json.Marshal(c)
+					fmt.Fprint(rw, string(b))
+				})
+			}
+			if pushEvent, ok := tt.event.Event.(*github.PushEvent); ok {
+				mux.HandleFunc(fmt.Sprintf("/repos/%s/%s/compare/%s...%s",
+					tt.event.Organization, tt.event.Repository, pushEvent.GetBefore(), tt.event.SHA), func(rw http.ResponseWriter, _ *http.Request) {
+					if tt.compareStatus != 0 {
+						rw.WriteHeader(tt.compareStatus)
+						return
+					}
+					b, _ := json.Marshal(tt.comparison)
 					fmt.Fprint(rw, string(b))
 				})
 			}
@@ -1757,10 +1876,13 @@ func TestGetFiles(t *testing.T) {
 					assert.Equal(t, *tt.commitFiles[i].Filename, changedFiles.All[i])
 				}
 			}
-			if tt.event.TriggerTarget == "push" {
+			if tt.event.TriggerTarget == "push" && tt.wantFiles == nil {
 				for i := range changedFiles.All {
 					assert.Equal(t, *tt.commit.Files[i].Filename, changedFiles.All[i])
 				}
+			}
+			if tt.wantFiles != nil {
+				assert.DeepEqual(t, tt.wantFiles, changedFiles.All)
 			}
 
 			// Check caching
